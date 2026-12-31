@@ -209,6 +209,10 @@ def _read(path: Path, grant: Grant, half_days: frozenset[date]) -> Batch:
     )
     if not grant.can_validate or not (synthetic or local):
         raise SourceError("access_denied")
+    return _normalize(read_object(path), grant, half_days)
+
+
+def read_object(path: Path) -> dict[str, object]:
     try:
         if not path.is_file():
             raise SourceError("file_error")
@@ -218,7 +222,7 @@ def _read(path: Path, grant: Grant, half_days: frozenset[date]) -> Batch:
         raise SourceError("file_error") from None
     if len(body) > MAX_FILE_BYTES:
         raise SourceError("file_too_large")
-    return _normalize(decode_object(body), grant, half_days)
+    return decode_object(body)
 
 
 def synthetic_batch(market: Market, kind: Kind) -> Batch:

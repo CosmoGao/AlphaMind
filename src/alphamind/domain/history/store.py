@@ -1,0 +1,242 @@
+"""跨批去重与历史身份核验。导入方一次提交多份文件，冲突时回滚整个保存点。"""
+
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
+from datetime import date, datetime
+from typing import Any
+
+from sqlalchemy import ARRAY, Integer, any_, bindparam, case, func, select, text
+from sqlalchemy.orm import Session
+
+from alphamind.db.models import HistoryBatch, HistoryRecord
+from alphamind.domain.synthetic import digest
+from alphamind.sources.common import SourceError
+from alphamind.sources.contracts import Daily, Fact
+
+from .contracts import FEEDS, Access, Dataset, Entry
+
+type Row = dict[str, Any]
+
+
+def lock(db: Session) -> None:
+    db.execute(text("SELECT pg_advisory_xact_lock(1003)"))
+
+
+def records(
+    db: Session,
+    dataset: Dataset,
+    market: str,
+    *,
+    day: date | None = None,
+    cutoff: datetime | None = None,
+    ids: list[int] | None = None,
+    kind: str | None = None,
+) -> list[Row]:
+    """一条语句读一致视图。按 ID 回读不再按时点选版，也不混入后来补录的批次。"""
+    r, b = HistoryRecord, HistoryBatch
+    stmt = select(r, b).join(b).where(b.data_class == dataset, b.market == market)
+    if ids is not None:
+        stmt = stmt.where(r.id == any_(bindparam("ids", ids, type_=ARRAY(Integer))))
+    else:
+        if day is not None:
+            stmt = stmt.where(r.effective_date <= day)
+        if cutoff is not None:
+            stmt = stmt.where(r.available_at <= cutoff, r.published_at <= cutoff)
+        if kind:
+            stmt = stmt.where(b.kind == kind)
+        stmt = stmt.distinct(r.logical_key)
+    stmt = stmt.order_by(r.logical_key, r.revision_no.desc())
+    result = []
+    for record, batch in db.execute(stmt):
+        result.append(
+            {
+                **record.payload,
+                "id": record.id,
+                "supersedes_id": record.supersedes_id,
+                "record_hash": record.record_hash,
+                "batch_id": batch.id,
+                "grant_id": batch.permissions["evidence_id"],
+                "layout": batch.layout,
+            }
+        )
+    return result
+
+
+def _day(row: Entry) -> date:
+    if isinstance(row, Daily):
+        return row.trade_date
+    if isinstance(row, Fact):
+        return row.period_end
+    return row.effective_date
+
+
+def append_batch(
+    db: Session,
+    access: Access,
+    dataset: Dataset,
+    layout: str,
+    rows: Sequence[Entry],
+) -> dict[str, int]:
+    access.check(dataset)
+    keyed = []
+    for row in rows:
+        if (row.source_key, row.market, row.kind) != (
+            access.source_key,
+            access.market,
+            access.kind,
+        ):
+            raise SourceError("scope_mismatch")
+        # 同一明确口径的事实只接受一条权威来源链。不同来源争用同键时拒绝静默覆盖。
+        key = digest([dataset, row.market, row.kind, row.key])
+        keyed.append((key, row.revision_no, row))
+    keyed.sort(key=lambda item: item[:2])
+    existing = {
+        (r.logical_key, r.revision_no): r
+        for r in db.scalars(
+            select(HistoryRecord).where(HistoryRecord.logical_key.in_({k for k, _, _ in keyed}))
+        )
+    }
+    new = []
+    for key, rev, row in keyed:
+        prior = existing.get((key, rev))
+        if prior and prior.record_hash != row.record_hash:
+            raise SourceError("version_conflict")
+        if not prior:
+            new.append((key, rev, row))
+    counts = {"inserted": len(new), "duplicates": len(rows) - len(new)}
+    if not new:
+        return counts
+    batch = HistoryBatch(
+        data_class=dataset,
+        market=access.market,
+        kind=access.kind,
+        source_key=access.source_key,
+        permissions=access.model_dump(),
+        layout=layout,
+        batch_digest=digest([r.record_hash for _, _, r in keyed]),
+        row_count=len(rows),
+        inserted=len(new),
+    )
+    db.add(batch)
+    db.flush()
+    # 按版次批量写入，先拿到上一版的数据库 ID。
+    versions: dict[int, list[tuple[str, Entry]]] = defaultdict(list)
+    for key, rev, row in new:
+        versions[rev].append((key, row))
+    for rev in sorted(versions):
+        for key, row in versions[rev]:
+            prev = existing.get((key, rev - 1))
+            payload = row.model_dump(mode="json", exclude={"record_hash"})
+            if rev > 1 and (
+                not prev
+                or prev.payload["source_version"] != row.supersedes
+                or prev.payload.get("issuer_id") != payload.get("issuer_id")
+            ):
+                raise SourceError("invalid_revision")
+            record = HistoryRecord(
+                logical_key=key,
+                revision_no=rev,
+                supersedes_id=prev.id if prev else None,
+                effective_date=_day(row),
+                record_hash=row.record_hash,
+                batch_id=batch.id,
+                published_at=row.published_at,
+                available_at=row.available_at,
+                collected_at=row.collected_at,
+                payload=payload,
+            )
+            db.add(record)
+            existing[key, rev] = record
+        db.flush()
+    return counts
+
+
+def group(rows: Iterable[Row]) -> dict[str, list[Row]]:
+    grouped: dict[str, list[Row]] = defaultdict(list)
+    for row in rows:
+        grouped[row["kind"]].append(row)
+    return grouped
+
+
+def timeline(rows: Sequence[Row]) -> Iterable[tuple[str, dict[str, Row]]]:
+    """同日先释放旧代码再应用变更，允许退市后复用代码。"""
+    events: dict[str, list[Row]] = defaultdict(list)
+    for row in rows:
+        events[row.get("trade_date") or row["effective_date"]].append(row)
+    active: dict[str, Row] = {}
+    symbols: dict[str, str] = {}
+    for day in sorted(events):
+        changes = [r for r in events[day] if r["kind"] == "listing"]
+        for row in changes:
+            if old := active.pop(row["security_id"], None):
+                del symbols[old["ticker"]]
+        for row in changes:
+            if row["state"] == "delisted":
+                continue
+            if row["ticker"] in symbols:
+                raise SourceError("ticker_conflict")
+            active[row["security_id"]] = row
+            symbols[row["ticker"]] = row["security_id"]
+        yield day, active
+
+
+def validate_market(db: Session, dataset: Dataset, market: str) -> None:
+    """来源适配器验证单文件。此处验证跨文件、跨期、跨批关系。"""
+    by = group(records(db, dataset, market))
+    owners: dict[str, str] = {}
+    calendar = {r["effective_date"]: r["session"] for r in by["calendar"]}
+    for r in by["listing"]:
+        if owners.setdefault(r["security_id"], r["issuer_id"]) != r["issuer_id"]:
+            raise SourceError("identity_conflict")
+    for r in by["industry"] + by["action"] + by["daily"]:
+        if owners.get(r["security_id"]) != r["issuer_id"]:
+            raise SourceError("identity_conflict")
+    issuers = set(owners.values())
+    symbols: dict[tuple[object, ...], str] = {}
+    for f in by["fact"]:
+        key: tuple[object, ...] = (f["source_key"], f["source_symbol"])
+        if f["layout"] != "sec_revenues":
+            key += (f["metric_code"], f["period_start"], f["period_end"])
+        if (
+            f["issuer_id"] not in issuers
+            or symbols.setdefault(key, f["issuer_id"]) != f["issuer_id"]
+        ):
+            raise SourceError("identity_conflict")
+    bars: dict[str, list[Row]] = defaultdict(list)
+    for bar in by["daily"]:
+        bars[bar["trade_date"]].append(bar)
+    for day, active in timeline(by["listing"] + by["daily"]):
+        for bar in bars[day]:
+            if calendar.get(day) not in ("regular", "half"):
+                raise SourceError("missing_session")
+            listing = active.get(bar["security_id"])
+            if (
+                not listing
+                or listing["state"] != "active"
+                or listing["ticker"] != bar["source_symbol"]
+            ):
+                raise SourceError("listing_conflict")
+
+
+def availability(
+    db: Session, dataset: Dataset, market: str, day: date, cutoff: datetime
+) -> dict[str, str]:
+    """仅供当前库的导入诊断。只返回类别，不将当前库存或未发布行带进研究视图。"""
+    r, b = HistoryRecord, HistoryBatch
+    in_range = case(
+        (b.kind.in_(("daily", "calendar")), r.effective_date == day), else_=r.effective_date <= day
+    )
+    query = (
+        select(
+            b.kind,
+            func.bool_or(in_range),
+            func.bool_or(in_range & (r.published_at <= cutoff) & (r.available_at <= cutoff)),
+        )
+        .join_from(b, r)
+        .where(b.market == market, b.data_class == dataset)
+        .group_by(b.kind)
+    )
+    status = {k: "missing_batch" for k in FEEDS}
+    for kind, matched, visible in db.execute(query):
+        status[kind] = "visible" if visible else "not_available" if matched else "missing_date"
+    return status

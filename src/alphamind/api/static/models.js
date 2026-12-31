@@ -1,5 +1,4 @@
 "use strict";
-const $ = (selector) => document.querySelector(selector);
 const content = $("#content"),
   notice = $("#notice"),
   editor = $("#editor");
@@ -29,12 +28,6 @@ let adminValue = "",
   editing,
   revision = 0;
 
-function node(tag, text = "", style = "") {
-  const item = document.createElement(tag);
-  item.className = style;
-  item.textContent = text;
-  return item;
-}
 function button(text, act, style) {
   const item = node("button", text, style);
   item.onclick = () => act(item);
@@ -44,17 +37,6 @@ function tell(text, style = "") {
   notice.textContent = text;
   notice.className = style;
 }
-function themeLabel() {
-  $("#theme").textContent = theme.dataset.theme === "dark" ? "浅色模式" : "深色模式";
-}
-themeLabel();
-$("#theme").onclick = () => {
-  theme.dataset.theme = theme.dataset.theme === "dark" ? "light" : "dark";
-  localStorage.setItem("theme", theme.dataset.theme);
-  themeLabel();
-};
-$("#exit").onclick = () => location.reload();
-
 async function api(path, method = "GET", body, requestId) {
   const headers = { Authorization: "Bearer " + adminValue };
   if (body) headers["Content-Type"] = "application/json";

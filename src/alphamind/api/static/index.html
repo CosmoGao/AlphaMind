@@ -7,16 +7,17 @@
     <script src="./theme.js"></script>
     <link rel="stylesheet" href="./tokens.css" />
     <link rel="stylesheet" href="./app.css" />
+    <script src="./controls.js" defer></script>
     <script src="./models.js" defer></script>
   </head>
   <body>
     <header>
       <strong>AlphaMind <span>智策</span></strong>
       <span class="bar"></span>
+      <a href="./history.html">数据中心</a>
       <button id="theme">切换主题</button>
       <button id="exit" hidden>退出</button>
     </header>
-    <!-- 数据中心与研究卡可在这里扩展独立导航，模型管理区只依赖管理员令牌。 -->
     <nav aria-label="模型管理" hidden>
       <h2>模型管理</h2>
       <a href="#services"

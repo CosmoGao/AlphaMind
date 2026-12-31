@@ -123,17 +123,27 @@ if refusal=$(compose run --rm --no-deps app alembic downgrade 0001 2>&1); then
 fi
 [[ "$refusal" == *"拒绝有损降级"* ]]
 compose exec -T postgres psql -U alphamind -v ON_ERROR_STOP=1 -Atc \
-  "SELECT version_num FROM alembic_version" | grep -qx 0002
+  "SELECT version_num FROM alembic_version" | grep -qx 0003
 compose run --rm --no-deps app alembic upgrade head
 compose run --rm --no-deps app alembic check
 echo "有损降级已拒绝，迁移版本及结构均未变化"
+[[ "$before" == "$(compose run --rm --no-deps -T app alphamind status)" ]]
+compose run --rm --no-deps -T app python - write < scripts/verify_history.py
+before=$(compose run --rm --no-deps -T app alphamind status)
+if refusal=$(compose run --rm --no-deps app alembic downgrade 0002 2>&1); then
+    echo "未阻止丢失历史数据" >&2
+    exit 1
+fi
+[[ "$refusal" == *"拒绝有损降级"* ]]
 compose --profile cli down
 compose --profile cli up -d --wait --wait-timeout 120
 compose exec -T app python - read < scripts/verify_runtime.py
+compose exec -T app python - read < scripts/verify_history.py
 [[ "$before" == "$(cli status)" ]]
 if [[ ${ALPHAMIND_BROWSER_TEST:-} == 1 ]]; then
     # 新的临时空库，避免浏览器演示修改前面的验收数据。
     compose --profile cli down -v
     compose --profile cli up -d --wait --wait-timeout 120
+    node scripts/verify_history_browser.cjs "$(compose port app 8000)"
     node scripts/verify_admin_browser.cjs "$(compose port app 8000)"
 fi

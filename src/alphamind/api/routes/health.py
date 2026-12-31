@@ -57,5 +57,6 @@ def overview() -> dict[str, Any]:
         "synthetic_only": True,
         "docs": "/docs",
         "admin": "/admin/",
+        "history": "/admin/history.html",
         "post": ["/api/v1/snapshots/seed", "/api/v1/snapshots/verify", "/api/v1/models/verify"],
     }

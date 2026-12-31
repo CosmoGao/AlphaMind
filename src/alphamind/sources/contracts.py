@@ -72,7 +72,7 @@ class Scope(StrictModel):
     kind: Kind
 
 
-class Grant(Scope):
+class Permissions(StrictModel):
     """由外部已复核的权限台账提供，文件没有声明权限的入口。"""
 
     evidence_id: Identifier
@@ -83,6 +83,10 @@ class Grant(Scope):
     can_derive: bool = False
     can_display: bool = False
     can_redistribute: bool = False
+
+
+class Grant(Permissions, Scope):
+    pass
 
 
 def _canonical(value: object) -> str:
@@ -97,10 +101,7 @@ def _canonical(value: object) -> str:
     raise TypeError("unsupported_value")
 
 
-class Revision(Scope):
-    issuer_id: Identifier
-    source_symbol: Identifier
-    currency: Literal["USD", "CNY", "HKD"]
+class Version(StrictModel):
     published_at: Instant
     available_at: Instant
     collected_at: Instant
@@ -128,6 +129,12 @@ class Revision(Scope):
         ):
             raise SourceError("invalid_time")
         return self
+
+
+class Revision(Version, Scope):
+    issuer_id: Identifier
+    source_symbol: Identifier
+    currency: Literal["USD", "CNY", "HKD"]
 
 
 class Daily(Revision):

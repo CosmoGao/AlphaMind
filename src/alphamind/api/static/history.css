@@ -1,0 +1,153 @@
+#pool fieldset,
+#snapshots fieldset {
+  grid-template-columns: minmax(112px, 1fr) minmax(88px, 1fr) minmax(160px, 1fr) minmax(
+      228px,
+      1.6fr
+    ) auto;
+  align-items: end;
+}
+#snapshots fieldset {
+  grid-template-columns: minmax(0, 320px) auto;
+  justify-content: start;
+}
+#zone,
+#demo p,
+#audit p,
+#evidence p {
+  margin-top: 8px;
+}
+#scope,
+#title,
+#detail-title,
+#audit,
+#evidence {
+  overflow-wrap: anywhere;
+}
+#stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 12px 0;
+  gap: 16px;
+}
+dt {
+  color: var(--color-text-muted);
+}
+dd {
+  margin: 4px 0 0;
+  font-weight: 600;
+  font-size: var(--font-size-title-md);
+  font-variant-numeric: tabular-nums;
+}
+summary {
+  padding-block: 8px;
+  color: var(--color-link);
+  cursor: pointer;
+  min-height: var(--control-h);
+}
+#demo .buttons {
+  margin-top: 16px;
+}
+#pages {
+  justify-content: end;
+  margin-top: 12px;
+}
+#universe .buttons label {
+  grid-template-columns: auto minmax(96px, 168px);
+  align-items: center;
+}
+#matches:not(:empty) {
+  margin-bottom: 12px;
+}
+td,
+th {
+  min-width: auto;
+  padding-block: 8px;
+}
+td:first-child,
+td:last-child {
+  white-space: normal;
+}
+td button {
+  overflow-wrap: anywhere;
+  color: var(--color-link);
+}
+td:nth-child(n + 4),
+th:nth-child(n + 4) {
+  text-align: right;
+}
+td:nth-child(4),
+td:nth-child(5) {
+  white-space: nowrap;
+}
+dialog[open] {
+  display: grid;
+  width: min(95vw, var(--form-max));
+  max-height: 90dvh;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+dialog .line {
+  margin: 0;
+  flex-wrap: nowrap;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--color-border);
+}
+#close {
+  flex-shrink: 0;
+}
+#evidence {
+  overflow: auto;
+  padding: 16px 24px;
+  font-variant-numeric: tabular-nums;
+}
+#evidence h3 {
+  font-size: var(--font-size-title-sm);
+  margin: 16px 0 4px;
+}
+#evidence details,
+#audit details {
+  border-bottom: 1px solid var(--color-border);
+  padding: 4px;
+}
+#evidence details[open],
+#audit details[open] {
+  padding-bottom: 12px;
+}
+@media (max-width: 1100px) {
+  #pool fieldset {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 840px), (pointer: coarse) {
+  summary {
+    min-height: 44px;
+    padding-block: 10px;
+  }
+  #stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 600px) {
+  #pool fieldset,
+  #snapshots fieldset {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #universe .buttons label {
+    width: 100%;
+    grid-template-columns: 72px minmax(0, 1fr);
+  }
+  #universe .buttons {
+    width: 100%;
+  }
+  #evidence {
+    padding: 12px;
+  }
+}
+@media (max-height: 360px) {
+  dialog .line {
+    padding: 4px 8px;
+  }
+  #detail-title {
+    max-height: 2.8em;
+    overflow: auto;
+  }
+}

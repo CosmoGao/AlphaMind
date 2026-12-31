@@ -116,7 +116,7 @@ def as_of(db: Session, market: str, cutoff: datetime) -> dict[str, Any]:
 
 def read_snapshot(db: Session, snapshot_id: int) -> dict[str, Any]:
     snapshot = db.get(DecisionSnapshot, snapshot_id)
-    if not snapshot:
+    if not snapshot or snapshot.universe_definition_version != UNIVERSE:
         raise ValueError("快照不存在")
     items = []
     for row in db.scalars(

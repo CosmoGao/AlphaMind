@@ -442,3 +442,28 @@ td:last-child {
     outline-color: Highlight;
   }
 }
+header a {
+  color: var(--color-link);
+  padding: 8px;
+  text-decoration: none;
+}
+header a:hover {
+  text-decoration: underline;
+}
+@media (max-width: 420px) {
+  header {
+    gap: 4px;
+    padding: 0 8px;
+  }
+  header :is(a, button) {
+    padding-inline: 4px;
+  }
+  header strong {
+    font-size: 16px;
+  }
+}
+@media (max-width: 350px) {
+  header:has(#exit:not([hidden])) strong {
+    display: none;
+  }
+}
