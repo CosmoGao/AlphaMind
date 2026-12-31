@@ -1,10 +1,13 @@
 """离线扫描 Git 文本与路径，仅输出位置和分类，避免泄露命中内容。"""
 
 import argparse
+import hashlib
 import re
 import subprocess
 from pathlib import Path
 
+# 仅认可 https://www.apache.org/licenses/LICENSE-2.0.txt 的原始字节，离线核验。
+APACHE_2_0_SHA256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
 FORBIDDEN = re.compile(
     r"(?i)(?:^|/)(?:licen[sc]e(?:$|[._-])|copying\b|\.env(?!\.example$)|"
     r"credentials?(?:\.|/)|secrets?(?:\.|/)|\.ssh/|data/|exports/|pgdata/|id_(?:rsa|ed25519))"
@@ -32,7 +35,10 @@ RULES = {
 
 
 def check(path: str, data: bytes) -> list[str]:
-    if FORBIDDEN.search(path):
+    if path == "LICENSE":
+        if hashlib.sha256(data).hexdigest() != APACHE_2_0_SHA256:
+            return ["LICENSE: 与 Apache-2.0 官方文本不一致"]
+    elif FORBIDDEN.search(path):
         return [f"{path}: 禁止的文件"]
     if b"\0" in data:
         return [f"{path}: 二进制文件需要人工审查"]
