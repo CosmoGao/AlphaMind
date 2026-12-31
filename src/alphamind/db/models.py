@@ -1,6 +1,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
+from uuid import UUID
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB
@@ -206,7 +207,14 @@ class ModelRuntime(Base):
     __table_args__ = (
         sa.CheckConstraint("runtime_type IN ('openai_http','cli_runner','mock_local')"),
         sa.CheckConstraint("config_version > 0"),
-        sa.CheckConstraint("credential_configured = (credential_ref IS NOT NULL)"),
+        sa.CheckConstraint(
+            "num_nonnulls(credential_ref, encrypted_key) = credential_configured::int",
+            name="ck_model_credential",
+        ),
+        sa.CheckConstraint(
+            "cli_engine IS NULL OR (runtime_type = 'cli_runner' AND cli_engine IN ('fixture','claude'))",
+            name="ck_cli_engine",
+        ),
         sa.CheckConstraint("credential_ref ~ '^env:[A-Z][A-Z0-9_]{0,63}$'"),
         sa.Index(
             "uq_global_default",
@@ -221,6 +229,8 @@ class ModelRuntime(Base):
     base_url: Mapped[str | None]
     credential_ref: Mapped[str | None]
     credential_configured: Mapped[bool]
+    encrypted_key: Mapped[bytes | None]
+    cli_engine: Mapped[str | None]
     light_model_id: Mapped[str]
     reasoning_model_id: Mapped[str]
     catalog_models_json: Mapped[list[str]] = mapped_column(JSONB)
@@ -256,9 +266,13 @@ class InvocationLog(Base):
         sa.CheckConstraint(
             "status IN ('succeeded','rate_limited','unavailable','timeout','error')"
         ),
+        sa.UniqueConstraint("request_id", name="uq_model_request"),
         sa.CheckConstraint("latency_ms >= 0 AND prompt_tokens >= 0 AND completion_tokens >= 0"),
     )
     task_type: Mapped[str]
+    request_id: Mapped[UUID | None]
+    input_digest: Mapped[Digest | None]
+    cli_engine_snapshot: Mapped[str | None]
     research_run_ref: Mapped[str] = mapped_column(index=True)
     decision_snapshot_id: Mapped[int | None] = mapped_column(
         sa.ForeignKey("decision_snapshots.id"), index=True

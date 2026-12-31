@@ -15,11 +15,15 @@ services:
   app:
     build: .
     user: "10001:10001"
-    networks: [default, db]
+    networks: [default, db, runner]
     ports:
       - "${ALPHAMIND_BIND_HOST:-127.0.0.1}:${ALPHAMIND_PORT:-8000}:8000"
     environment:
       ALPHAMIND_DB_HOST: postgres
+      ALPHAMIND_ADMIN_TOKEN: ${ALPHAMIND_ADMIN_TOKEN:-}
+      ALPHAMIND_MODEL_KEY: ${ALPHAMIND_MODEL_KEY:-}
+      ALPHAMIND_HTTP_TARGETS: ${ALPHAMIND_HTTP_TARGETS:-}
+      ALPHAMIND_RUNNER_TOKEN: ${ALPHAMIND_RUNNER_TOKEN:-}
       ALPHAMIND_DB_PASSWORD: ${ALPHAMIND_DB_PASSWORD:?Set a random database password}
     depends_on:
       postgres:
@@ -29,8 +33,32 @@ services:
       interval: 4s
       timeout: 5s
       retries: 15
+  cli-runner:
+    profiles: [cli]
+    build: .
+    command: ["uvicorn", "alphamind.llm.runner:app", "--host", "0.0.0.0", "--port", "8100", "--no-access-log", "--workers", "1"]
+    user: "10001:10001"
+    init: true
+    networks: [runner]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 64
+    cpus: 1
+    tmpfs:
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
+    volumes:
+      - cli-auth:/auth:ro
+    environment:
+      ALPHAMIND_RUNNER_TOKEN: ${ALPHAMIND_RUNNER_TOKEN:-}
+      ALPHAMIND_CLI_ENGINE: ${ALPHAMIND_CLI_ENGINE:-}
+      ALPHAMIND_CLI_MODELS: ${ALPHAMIND_CLI_MODELS:-}
 networks:
+  runner:
+    internal: true
   db:
     internal: true
 volumes:
+  cli-auth:
   pgdata:
