@@ -4,6 +4,42 @@
 
 按用途区分三类权限。**公开**指免费查阅或按官方规则访问，仍须核实批量使用、保留、派生和再分发权。**订阅**指个人研究产品或商业 API 候选，当前均未获项目授权。**受限**指只有网站展示、权限不明或条款限制，不能作为生产基线。没有报价即保留待核项，不按免费估算。任何原始数据都不进仓。
 
+## M1 接入结论与证据
+
+截至 **2026-12-31 UTC**，可重放三地授权文件的读入与更正选版。**可用于历史研究的实源批次为 0**。下表的行数是接口抽验通过的记录数，未发请求写作「未请求」。无完整股票池、交易日历、修订时点、历史使用权的样本均不能回测。三地各两类的合成验收单独计数，见[本地接入与数据中心契约](source-contract.md)。
+
+| 市场及数据 | 来源、核验日期与实测结果（UTC） | 缺口与可运行替代 |
+|---|---|---|
+| US 日线 | 12-31 沿用下文 M0 [Alpha Vantage 公开示例](https://www.alphavantage.co/documentation/#daily) HTTP 200，100 行。本轮复用同一解析器，离线复验，未扩大请求范围 | 仅示例。无逐日公开时刻、退市及公司行动。已获授权文件可用 `alpha_daily` |
+| US 财报 | 12-31 [SEC EDGAR](https://www.sec.gov/search-filings/edgar-application-programming-interfaces) 前次 HTTP 403，0 行，`access_denied`，本轮未重试。12-31 **15:10:07** [FDIC BankFind](https://api.fdic.gov/banks/docs/) HTTP 200，1 行 | FDIC 仅抽验银行监管季报，缺上市发行人映射、口径、原版及更正传播时点。不能当控股公司合并报表。已获授权 XBRL 选列用 `sec_revenues` |
+| HK 日线 | 12-31 [港交所收市统计](https://data.hkex.com.hk/catalog/dataset/b58e943ed6b6471baa1f12a9b94afa27) 未请求，待授权 | 缺历史批次、停复牌和竞价口径。已获授权文件可用 [`hk_daily`](https://tushare.pro/document/2?doc_id=192) 选列 |
+| HK 财报 | 12-31 [披露易](https://www2.hkexnews.hk/Global/Exchange/Terms-of-Use?sc_lang=en) 未请求，自动获取受限 | 缺原件、双语去重、报告币种与修订链。已获授权文件可用 [`hk_income`](https://tushare.pro/document/2?doc_id=389) 营业额选列 |
+| CN_A 日线 | 12-31 沪深交易所行情未请求，项目自动访问条件未核实 | 缺停复牌、除权与完整板块覆盖。已获授权文件可用 [`daily`](https://tushare.pro/document/2?doc_id=27) 选列 |
+| CN_A 财报 | 12-31 沪深交易所披露未请求，项目自动访问条件未核实 | 缺实发时刻、更正链和北交所覆盖。已获授权文件可用 [`income`](https://tushare.pro/document/2?doc_id=33) 合并收入选列 |
+
+### 访问和使用条件
+
+以下是本次执行边界。表中「关」表示未取得足以支持本项目相应用途的依据。在线验证只返回脱敏统计，原文不打印、不落盘、不上传。存储、派生、展示、再分发分别核实，任一类别的允许不传递到其他类别。
+
+| 来源与核对依据 | 自动访问 | 历史存储 | 研究派生 | 展示明细 | 再分发 |
+|---|---|---|---|---|---|
+| [Alpha Vantage §2–5](https://www.alphavantage.co/terms_of_service/) | 只保留符合个人非商业条件的手动官方示例。机构、团队用途需另核。A 股文档示例带 `full`，不试取 | 关 | 关 | 关 | 关 |
+| [SEC 公平访问](https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data) | 缺获准申报信息，停止 | 关 | 关 | 关 | 关 |
+| [FDIC 开放 API](https://api.fdic.gov/banks/docs/) 与[报表口径](https://banks.data.fdic.gov/bankfind-suite/help?helpTopic=disclaimers-and-methodologies) | 官方提供程序查询，当前无需申领密钥。仅单次小样本；接口说明未作为后四项授权依据 | 关 | 关 | 关 | 关 |
+| [HKEX 第 4、5 条](https://www.hkex.com.hk/global/exchange/terms-of-use?sc_lang=en) 与[披露易条款](https://www2.hkexnews.hk/Global/Exchange/Terms-of-Use?sc_lang=en) | 禁止自动抓取、挖掘等用途，未取得另行许可。历史产品另核合同 | 关 | 关 | 关 | 关 |
+| [上交所](https://www.sse.com.cn/home/legal/) 与[深交所](https://www.szse.cn/application/laws/index.html)法律声明 | 非商业浏览下载条款未证明项目可自动采集。未用网页接口替代授权行情服务 | 关 | 关 | 关 | 关 |
+| [Tushare 权限表](https://tushare.pro/document/1?doc_id=108)及上表接口说明 | 积分、账号或专项权限未取得。只按公开字段说明适配合成选列 | 关 | 关 | 关 | 关 |
+
+### FDIC 抽验复现
+
+仅在仍符合官方条件时手动运行一次。不要加入常驻任务或 CI。
+
+```bash
+uv run --locked python -m alphamind.sources --live fdic
+```
+
+固定使用[官方接口定义](https://api.fdic.gov/banks/docs/swagger.yaml)的示例机构，按报告期倒序取一条。按[字段字典](https://api.fdic.gov/banks/docs/risview_properties.yaml)检查机构证号、季末日期、总资产数值，不回显任何字段值。采集时刻来自响应收完时的 UTC 时钟，`published_at`、`available_at` 均为 `null`。与下文日线脚本共用单次请求、超时、响应上限、截断和错误处理。收到拒绝、限流或错误立即结束，不切换身份或镜像重试。独立的离线文件校验仍可运行。
+
 ## US
 
 ### 免费日线示例的只读试接
@@ -21,7 +57,7 @@ uv run --locked pytest -q tests/test_probe_daily.py
 
 无参数只显示说明。离线实测 55 项通过，测试与 CI 使用合成响应替换网络连接，覆盖访问拒绝、重定向、限流、超时、供应方错误消息、畸形或超大响应、标的不符、重复日期或字段、缺列、非法量价及输出脱敏。标准库 `HTTPResponse` 直接读取合成报文，验证定长、分块及连接关闭三种结束方式和提前断开的处理。
 
-仅下列命令手动联网，每次运行只请求固定示例一次。不要循环执行或加入 CI、定时任务。
+日线脚本仅下列命令手动联网，每次运行只请求固定示例一次。不要循环执行或加入 CI、定时任务。
 
 ```bash
 uv run --locked python scripts/probe_daily.py --live
