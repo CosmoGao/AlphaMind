@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>模型管理 · AlphaMind 智策</title>
+    <script src="./theme.js"></script>
+    <link rel="stylesheet" href="./tokens.css" />
+    <link rel="stylesheet" href="./app.css" />
+    <script src="./models.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <strong>AlphaMind <span>智策</span></strong>
+      <span class="bar"></span>
+      <button id="theme">切换主题</button>
+      <button id="exit" hidden>退出</button>
+    </header>
+    <!-- 数据中心与研究卡可在这里扩展独立导航，模型管理区只依赖管理员令牌。 -->
+    <nav aria-label="模型管理" hidden>
+      <h2>模型管理</h2>
+      <a href="#services"
+        ><svg viewBox="0 0 24 24">
+          <rect x="3" y="4" width="18" height="6" rx="2" />
+          <rect x="3" y="14" width="18" height="6" rx="2" />
+          <path d="M6 7h3m-3 10h3" /></svg
+        >模型服务</a
+      >
+      <a href="#routes"
+        ><svg viewBox="0 0 24 24">
+          <path d="M4 12h5q3 0 3-3t3-3h5m-4-4 4 4-4 4M9 12q3 0 3 3t3 3h5m-4-4 4 4-4 4" /></svg
+        >任务路由</a
+      >
+      <a href="#history"
+        ><svg viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v6l4 2" /></svg>调用记录</a
+      >
+    </nav>
+    <main tabindex="-1">
+      <div class="wrap">
+        <div class="line">
+          <h1 tabindex="-1">模型管理</h1>
+          <div id="actions" class="buttons"></div>
+        </div>
+        <p id="notice" role="status"></p>
+        <div id="jobs"></div>
+        <form id="login" class="panel">
+          <h2>管理员验证</h2>
+          <p>输入本机配置的管理员令牌。令牌只在当前页面有效，刷新后需重新输入。</p>
+          <label>管理员令牌<input type="password" name="auth" autocomplete="off" required /></label>
+          <button class="primary">进入管理页</button>
+        </form>
+        <section id="content" aria-label="管理内容"></section>
+      </div>
+    </main>
+    <dialog id="editor" aria-labelledby="dialog-title">
+      <form id="edit" autocomplete="off" novalidate>
+        <h2 id="dialog-title"></h2>
+        <div class="fields">
+          <fieldset id="runtime">
+            <label
+              >服务名称<input name="display_name" maxlength="60" required placeholder="例如，行业研究"
+            /></label>
+            <label
+              >服务标识<input
+                name="runtime_key"
+                maxlength="48"
+                required
+                pattern="[a-z][a-z0-9\-]*"
+                placeholder="例如，research-a"
+                aria-describedby="key-note"
+            /></label>
+            <small id="key-note">小写字母开头，可含小写字母、数字和短横线。保存后固定。</small>
+            <label
+              >接入方式<select name="runtime_type">
+                <option value="mock_local">本地模拟</option>
+                <option value="openai_http">OpenAI 兼容 HTTP</option>
+                <option value="cli_runner">隔离 CLI</option>
+              </select></label
+            >
+            <fieldset id="http">
+              <label
+                >服务地址<input name="base_url" type="url" required placeholder="https://api.example/v1"
+              /></label>
+              <small>仅可访问已授权的 HTTPS 地址。更换地址时请重填或清除密钥。</small>
+              <label
+                >API 密钥<input
+                  name="api_key"
+                  type="password"
+                  minlength="8"
+                  maxlength="4096"
+                  autocomplete="new-password"
+              /></label>
+              <small id="key-state"></small>
+              <label class="check"><input type="checkbox" name="clear_key" />清除已存密钥</label>
+            </fieldset>
+            <fieldset id="cli">
+              <label
+                >固定引擎<select name="cli_engine" required>
+                  <option value="fixture">本地替身</option>
+                  <option value="claude">Claude CLI</option>
+                </select></label
+              >
+              <small>引擎须与独立执行器配置一致。原生 CLI 连接测试会使用轻量模型。</small>
+            </fieldset>
+            <label
+              >轻量模型<input
+                name="light_model_id"
+                list="catalog"
+                required
+                maxlength="96"
+                placeholder="选择或输入模型 ID"
+            /></label>
+            <label
+              >推理模型<input
+                name="reasoning_model_id"
+                list="catalog"
+                required
+                maxlength="96"
+                placeholder="选择或输入模型 ID"
+            /></label>
+            <label class="check"><input type="checkbox" name="is_enabled" />启用服务</label>
+            <label class="check"><input type="checkbox" name="is_global_default" />设为全局默认</label>
+            <small>修改默认服务会影响所有继承默认配置的任务。</small>
+          </fieldset>
+          <fieldset id="task">
+            <label>模型服务<select name="service"></select></label>
+            <label
+              >模型档位<select name="model_tier">
+                <option value="light">轻量</option>
+                <option value="reasoning">推理</option>
+              </select></label
+            >
+            <label
+              >指定模型 ID（可选）<input
+                name="model_id_override"
+                list="catalog"
+                maxlength="96"
+                placeholder="留空使用所选档位"
+            /></label>
+            <small>手填或从目录选择，优先于模型档位。</small>
+          </fieldset>
+          <datalist id="catalog"></datalist>
+          <p id="models"></p>
+        </div>
+        <footer>
+          <p id="problem" role="alert"></p>
+          <div class="buttons">
+            <button type="button" id="dismiss">取消</button><button class="primary">保存</button>
+          </div>
+        </footer>
+      </form>
+    </dialog>
+  </body>
+</html>

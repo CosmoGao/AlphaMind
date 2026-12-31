@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-project="alphamind-m0-verify-$(date +%s)-$$-$(python3 -c 'import secrets;print(secrets.token_hex(5))')"
+project="alphamind-verify-$(date +%s)-$$-$(python3 -c 'import secrets;print(secrets.token_hex(5))')"
+unset COMPOSE_PROFILES
 export ALPHAMIND_BIND_HOST=127.0.0.1
 export ALPHAMIND_PORT=0
 ALPHAMIND_DB_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 export ALPHAMIND_DB_PASSWORD
+export ALPHAMIND_HTTP_TARGETS="" ALPHAMIND_CLI_ENGINE=fixture ALPHAMIND_CLI_MODELS=""
+for name in ALPHAMIND_ADMIN_TOKEN ALPHAMIND_MODEL_KEY ALPHAMIND_RUNNER_TOKEN; do
+    printf -v "$name" '%s' "$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+    export "$name"
+done
 compose() {
     docker compose --env-file /dev/null -f docker-compose.yml -p "$project" "$@"
 }
@@ -16,7 +22,7 @@ resources() {
     docker network ls -q --filter "$filter" || return 1
 }
 cleanup() {
-    compose down -v --remove-orphans --rmi local
+    compose --profile cli down -v --remove-orphans --rmi local
     local remaining
     remaining=$(resources)
     [[ -z "$remaining" ]] || { echo "临时资源未清理" >&2; exit 1; }
@@ -42,10 +48,13 @@ cli() { compose exec -T app alphamind "$@"; }
 echo "隔离项目 $project"
 existing=$(resources)
 [[ -z "$existing" ]]
-if docker volume inspect "${project}_pgdata" >/dev/null 2>&1; then exit 1; fi
+for volume in pgdata cli-auth; do
+    if docker volume inspect "${project}_${volume}" >/dev/null 2>&1; then exit 1; fi
+done
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 compose config -q
+[[ $(compose config --services | sort | xargs) == "app postgres" ]]
 compose up --build -d --wait --wait-timeout 120
 check_ready
 compose exec -T app python -c 'import os; assert os.getuid()==os.getgid()==10001'
@@ -58,6 +67,12 @@ first,second=map(json.loads,sys.argv[1:])
 if first["rows_inserted"]<=0 or second!={"rows_inserted":0,"rows_skipped_duplicate":first["rows_inserted"]}:
     raise SystemExit("重复导入检查失败")
 PY
+# 在已有数据、尚无新模型元数据的卷上完成无损往返。
+compose stop app
+compose run --rm --no-deps app alembic downgrade 0001
+compose run --rm --no-deps app alembic upgrade head
+compose run --rm --no-deps app alembic check
+compose up -d --wait --wait-timeout 120
 cli verify-models
 cli verify-pit
 before=$(cli status)
@@ -76,3 +91,49 @@ check_ready
 after=$(cli status)
 [[ "$before" == "$after" ]] || { echo "重建前后内容不一致" >&2; exit 1; }
 echo "重建后全部表的行数和内容摘要一致"
+
+compose --profile cli up -d --build --wait --wait-timeout 120
+compose exec -T cli-runner python -c 'import os,socket
+assert os.getuid()==10001 and not any(os.getenv("ALPHAMIND_"+k) for k in ("DB_PASSWORD","MODEL_KEY","ADMIN_TOKEN"))
+try:
+    socket.gethostbyname("postgres")
+except socket.gaierror:
+    pass
+else:
+    raise SystemExit("执行器不应能解析数据库")'
+# 仅在本次新建的专属卷中准备随机标记。运行中的 Runner 始终以只读方式挂载。
+docker run --rm -i --network none -v "${project}_cli-auth:/auth" python:3.12-slim python - <<'PY'
+import os, secrets
+from pathlib import Path
+for name in ("demo-a", "demo-b"):
+    path = Path("/auth", name)
+    with path.open("x") as f:
+        f.write(secrets.token_hex(24))
+    path.chmod(0o400)
+    os.chown(path, 10001, 10001)
+PY
+compose exec -T cli-runner python - < scripts/verify_cli_isolation.py
+compose exec -T app python - write < scripts/verify_runtime.py
+before=$(cli status)
+# 有调用和受保护的配置时必须明确拒绝，不能因其他命令失败而误报通过。
+compose --profile cli stop app cli-runner
+if refusal=$(compose run --rm --no-deps app alembic downgrade 0001 2>&1); then
+    echo "未阻止有损回退" >&2
+    exit 1
+fi
+[[ "$refusal" == *"拒绝有损降级"* ]]
+compose exec -T postgres psql -U alphamind -v ON_ERROR_STOP=1 -Atc \
+  "SELECT version_num FROM alembic_version" | grep -qx 0002
+compose run --rm --no-deps app alembic upgrade head
+compose run --rm --no-deps app alembic check
+echo "有损降级已拒绝，迁移版本及结构均未变化"
+compose --profile cli down
+compose --profile cli up -d --wait --wait-timeout 120
+compose exec -T app python - read < scripts/verify_runtime.py
+[[ "$before" == "$(cli status)" ]]
+if [[ ${ALPHAMIND_BROWSER_TEST:-} == 1 ]]; then
+    # 新的临时空库，避免浏览器演示修改前面的验收数据。
+    compose --profile cli down -v
+    compose --profile cli up -d --wait --wait-timeout 120
+    node scripts/verify_admin_browser.cjs "$(compose port app 8000)"
+fi

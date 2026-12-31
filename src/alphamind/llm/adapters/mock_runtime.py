@@ -14,7 +14,7 @@ class MockRuntime:
     def list_models(self) -> list[str]:
         return list(self.models)
 
-    def invoke(self, model_id: str, task: Task) -> str:
+    def invoke(self, model_id: str, task: Task, evidence: str = "") -> str:
         sleep(self.simulation.delay_ms / 1000)
         if self.simulation.fault:
             raise GatewayError(self.simulation.fault)

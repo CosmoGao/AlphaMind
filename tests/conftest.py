@@ -66,6 +66,12 @@ def postgres():
         docker("stop", "-t", "3", container)
 
 
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    for name in ("HTTP_TARGETS", "RUNNER_TOKEN", "MODEL_KEY", "CLI_ENGINE", "ADMIN_TOKEN"):
+        monkeypatch.delenv("ALPHAMIND_" + name, raising=False)
+
+
 @pytest.fixture(scope="session")
 def pg():
     with postgres() as (port, password):
@@ -101,6 +107,8 @@ def db(pg):
 
 @pytest.fixture
 def client(pg, db, monkeypatch):
+    token = secrets.token_hex(32)
+    monkeypatch.setenv("ALPHAMIND_ADMIN_TOKEN", token)
     monkeypatch.setattr(health, "engine", lambda: pg)
 
     def isolated():
@@ -113,6 +121,7 @@ def client(pg, db, monkeypatch):
     app.dependency_overrides[database] = isolated
     try:
         with TestClient(app) as test:
+            test.headers["Authorization"] = "Bearer " + token
             yield test
     finally:
         app.dependency_overrides.clear()
