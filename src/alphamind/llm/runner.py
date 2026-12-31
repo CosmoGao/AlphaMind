@@ -23,6 +23,8 @@ from .contracts import GatewayError, ModelId
 TIMEOUT = 60
 MAX_OUTPUT = 65536
 AUTH_DIR = Path("/auth")
+SETPRIV = "/usr/bin/setpriv"
+FIXTURE = Path(__file__).with_name("runner_fixture.py")
 BINARY = "/usr/local/bin/claude"
 
 
@@ -45,7 +47,7 @@ def command(job: Job, env: dict[str, str]) -> list[str]:
     if job.engine != os.getenv("ALPHAMIND_CLI_ENGINE"):
         raise GatewayError("unavailable")
     if job.engine == "fixture":
-        return [sys.executable, "-I", str(Path(__file__).with_name("runner_fixture.py")), job.model]
+        return [sys.executable, "-I", str(FIXTURE), job.model]
     key = AUTH_DIR / job.runtime_key
     if not key.is_file() or key.is_symlink():
         raise GatewayError("unavailable")
@@ -72,6 +74,28 @@ def command(job: Job, env: dict[str, str]) -> list[str]:
         "json",
         "--model",
         job.model,
+    ]
+
+
+def sandbox(folder: str) -> list[str]:
+    # 由内核限制子进程及其后代。凭据卷、父进程文件和其他任务目录均不放行。
+    # 只有受信任的 Runner 选择并读取密钥，隔离器缺失或规则加载失败时不重试。
+    return [
+        SETPRIV,
+        "--no-new-privs",
+        "--landlock-access",
+        "fs:read-file,read-dir,execute",
+        "--landlock-rule",
+        "path-beneath:read-file,read-dir,execute:/usr",
+        "--landlock-rule",
+        "path-beneath:read-file,read-dir:/etc",
+        "--landlock-rule",
+        "path-beneath:read-file,read-dir:/dev",
+        "--landlock-rule",
+        f"path-beneath:read-file,read-dir:{folder}",
+        "--landlock-rule",
+        f"path-beneath:read-file,read-dir:{sys.prefix}",
+        "--",
     ]
 
 
@@ -104,7 +128,9 @@ async def execute(job: Job, stop: asyncio.Event) -> str:
         }
         argv = command(job, env)
         proc = await asyncio.create_subprocess_exec(
+            *sandbox(folder),
             *argv,
+            close_fds=True,
             cwd=work,
             env=env,
             start_new_session=True,

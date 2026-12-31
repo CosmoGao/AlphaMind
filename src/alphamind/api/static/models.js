@@ -306,6 +306,7 @@ function logTable() {
     const action = row.insertCell();
     if (
       ["rate_limited", "timeout", "unavailable"].includes(r.status) &&
+      r.request_id &&
       !r.requires_evidence &&
       !historyRows.some((x) => x.retry_of_invocation_id === r.id)
     ) {
@@ -408,18 +409,26 @@ editor.oncancel = (event) => {
 for (const input of [fields.light_model_id, fields.reasoning_model_id, fields.model_id_override]) {
   input.pattern = "[a-zA-Z0-9][a-zA-Z0-9_:\\/.\\-]*";
 }
-form.addEventListener(
-  "invalid",
-  (e) => {
-    e.target.setAttribute("aria-invalid", "true");
-    e.target.setAttribute("aria-describedby", "problem");
-    $("#problem").textContent = "请填写必填项，检查标识和模型 ID 格式。";
-  },
-  true,
-);
-form.oninput = (e) => e.target.removeAttribute("aria-invalid");
+form.oninput = (e) => {
+  if (e.target.hasAttribute("aria-invalid")) {
+    e.target.removeAttribute("aria-invalid");
+    $("#problem").textContent = "";
+  }
+};
 form.onsubmit = async (event) => {
   event.preventDefault();
+  if (!form.checkValidity()) {
+    const first = form.querySelector("input:invalid, select:invalid");
+    const label = first.labels[0].firstChild.textContent.trim();
+    $("#problem").textContent = first.validity.valueMissing
+      ? "请填写" + label
+      : "请检查" + label + "的格式";
+    first.setAttribute("aria-invalid", "true");
+    first.setAttribute("aria-errormessage", "problem");
+    first.focus();
+    first.scrollIntoView({ block: "nearest" });
+    return;
+  }
   const { task, value } = editing;
   const data = new FormData(form);
   const body = task

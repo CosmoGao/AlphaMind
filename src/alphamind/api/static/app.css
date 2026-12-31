@@ -404,6 +404,35 @@ td:last-child {
     display: none;
   }
 }
+/* 高倍缩放时给表单留出一整行标签、输入框和焦点环。 */
+@media (max-height: 360px) {
+  dialog {
+    max-height: calc(100dvh - 4px);
+  }
+  #edit {
+    max-height: calc(100dvh - 8px);
+    grid-template-rows: auto minmax(84px, 1fr) auto;
+  }
+  #edit h2 {
+    padding: 2px 12px;
+  }
+  .fields {
+    padding: 6px 12px;
+    scroll-padding-block: 6px;
+  }
+  footer {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+    align-items: center;
+    padding: 6px 12px;
+  }
+  #problem:not(:empty) {
+    margin: 0;
+    max-height: 3em;
+    overflow: auto;
+  }
+}
 @media (forced-colors: active) {
   nav a[aria-current] {
     outline: 2px solid Highlight;

@@ -67,6 +67,12 @@ first,second=map(json.loads,sys.argv[1:])
 if first["rows_inserted"]<=0 or second!={"rows_inserted":0,"rows_skipped_duplicate":first["rows_inserted"]}:
     raise SystemExit("重复导入检查失败")
 PY
+# 在已有数据、尚无新模型元数据的卷上完成无损往返。
+compose stop app
+compose run --rm --no-deps app alembic downgrade 0001
+compose run --rm --no-deps app alembic upgrade head
+compose run --rm --no-deps app alembic check
+compose up -d --wait --wait-timeout 120
 cli verify-models
 cli verify-pit
 before=$(cli status)
@@ -86,13 +92,6 @@ after=$(cli status)
 [[ "$before" == "$after" ]] || { echo "重建前后内容不一致" >&2; exit 1; }
 echo "重建后全部表的行数和内容摘要一致"
 
-# 在已有配置和只追加日志的卷上验证回退与再次升级。
-compose stop app
-compose run --rm --no-deps app alembic downgrade 0001
-compose run --rm --no-deps app alembic upgrade head
-compose run --rm --no-deps app alembic check
-compose exec -T postgres psql -U alphamind -v ON_ERROR_STOP=1 -Atc \
-  "SELECT count(*) FROM model_invocation_logs WHERE request_id IS NULL" | grep -qx 8
 compose --profile cli up -d --build --wait --wait-timeout 120
 compose exec -T cli-runner python -c 'import os,socket
 assert os.getuid()==10001 and not any(os.getenv("ALPHAMIND_"+k) for k in ("DB_PASSWORD","MODEL_KEY","ADMIN_TOKEN"))
@@ -102,8 +101,32 @@ except socket.gaierror:
     pass
 else:
     raise SystemExit("执行器不应能解析数据库")'
+# 仅在本次新建的专属卷中准备随机标记。运行中的 Runner 始终以只读方式挂载。
+docker run --rm -i --network none -v "${project}_cli-auth:/auth" python:3.12-slim python - <<'PY'
+import os, secrets
+from pathlib import Path
+for name in ("demo-a", "demo-b"):
+    path = Path("/auth", name)
+    with path.open("x") as f:
+        f.write(secrets.token_hex(24))
+    path.chmod(0o400)
+    os.chown(path, 10001, 10001)
+PY
+compose exec -T cli-runner python - < scripts/verify_cli_isolation.py
 compose exec -T app python - write < scripts/verify_runtime.py
 before=$(cli status)
+# 有调用和受保护的配置时必须明确拒绝，不能因其他命令失败而误报通过。
+compose --profile cli stop app cli-runner
+if refusal=$(compose run --rm --no-deps app alembic downgrade 0001 2>&1); then
+    echo "未阻止有损回退" >&2
+    exit 1
+fi
+[[ "$refusal" == *"拒绝有损降级"* ]]
+compose exec -T postgres psql -U alphamind -v ON_ERROR_STOP=1 -Atc \
+  "SELECT version_num FROM alembic_version" | grep -qx 0002
+compose run --rm --no-deps app alembic upgrade head
+compose run --rm --no-deps app alembic check
+echo "有损降级已拒绝，迁移版本及结构均未变化"
 compose --profile cli down
 compose --profile cli up -d --wait --wait-timeout 120
 compose exec -T app python - read < scripts/verify_runtime.py

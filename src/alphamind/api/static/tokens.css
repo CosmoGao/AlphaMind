@@ -1,3 +1,9 @@
+/*
+ * Copyright 2026 Frontend Standard contributors / CosmoGao
+ * Apache-2.0
+ * 来源 https://github.com/CosmoGao/frontend-standard/blob/eea572d23dd1a9494dfbaaaf90e36431d22b0b69/tokens.css
+ * 本地仅补充此声明，保留原始主题定义。
+ */
 /* 前端与VI规范 v2.0：完整 sRGB HEX/HEX8 与分主题阴影；不要套 hsl(var(...))。 */
 :root {
   --font-sans: system-ui, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;

@@ -19,7 +19,8 @@ async function verify(browser, width, height, scheme) {
   p.setDefaultTimeout(5000);
   p.on("pageerror", (error) => errors.push(error.message));
   p.on("console", (m) => {
-    if (m.type() === "error" && !m.text().includes("Failed to load resource")) errors.push(m.text());
+    if (m.type() === "error" && !m.text().includes("Failed to load resource"))
+      errors.push(m.text());
   });
   const button = (name) => p.getByRole("button", { name, exact: true });
   const fill = (key, value) => p.locator('[name="' + key + '"]').fill(value);
@@ -33,7 +34,47 @@ async function verify(browser, width, height, scheme) {
         ),
       ),
     );
-    if (output) await p.screenshot({ path: path.join(output, name + "-" + width + ".png") });
+    if (output)
+      await p.screenshot({ path: path.join(output, name + "-" + p.viewportSize().width + ".png") });
+  }
+  // 分别对应 1280×720 与 1440×900 在 400% 缩放下的 CSS 视口。
+  async function checkZoom() {
+    const open = button("新增服务");
+    await open.waitFor();
+    for (const [w, h] of [
+      [320, 180],
+      [360, 225],
+    ]) {
+      await p.setViewportSize({ width: w, height: h });
+      await open.focus();
+      await p.keyboard.press("Enter");
+      await button("保存").focus();
+      await p.keyboard.press("Enter");
+      await wait("请填写服务名称");
+      assert.equal(await p.evaluate(() => document.activeElement.name), "display_name");
+      // 仅判断元素存在不能发现被固定区裁切。检查上下沿的实际命中元素。
+      for (const selector of [":focus", "#problem", "#dismiss", "#edit .primary"]) {
+        assert(
+          await p.locator(selector).evaluate((el) => {
+            const r = el.getBoundingClientRect();
+            return (
+              r.width > 0 &&
+              r.height > 0 &&
+              [r.top + 1, r.bottom - 1].every((y) =>
+                el.contains(document.elementFromPoint(r.left + r.width / 2, y)),
+              )
+            );
+          }),
+          scheme + " " + w + " " + selector + " 被遮挡",
+        );
+      }
+      await screen("zoom-" + scheme);
+      await p.keyboard.press("Tab");
+      assert.equal(await p.evaluate(() => document.activeElement.name), "runtime_key");
+      await p.keyboard.press("Escape");
+      assert(await open.evaluate((el) => el === document.activeElement));
+    }
+    await p.setViewportSize({ width, height });
   }
   await p.goto(root);
   assert.equal(await p.locator("html").getAttribute("data-theme"), scheme);
@@ -53,13 +94,16 @@ async function verify(browser, width, height, scheme) {
   await p.keyboard.press("Enter");
   await wait("正在读取");
   await screen("loading");
+  await checkZoom();
   if (scheme === "light") {
     await wait("尚未配置");
     await screen("empty");
     await button("新增服务").focus();
     await p.keyboard.press("Enter");
     await p.keyboard.press("Tab");
-    assert(await p.evaluate(() => document.querySelector("dialog").contains(document.activeElement)));
+    assert(
+      await p.evaluate(() => document.querySelector("dialog").contains(document.activeElement)),
+    );
     await p.keyboard.press("Escape");
     assert(await button("新增服务").evaluate((el) => el === document.activeElement));
     for (const key of ["a", "b"]) {
@@ -67,7 +111,10 @@ async function verify(browser, width, height, scheme) {
       await fill("display_name", "模拟服务 " + key.toUpperCase());
       await fill("runtime_key", "mock-runtime-" + key);
       for (const tier of ["light", "reasoning"])
-        await fill(tier + "_model_id", "mock-runtime-" + key + (tier === "light" ? "-light" : "-deep"));
+        await fill(
+          tier + "_model_id",
+          "mock-runtime-" + key + (tier === "light" ? "-light" : "-deep"),
+        );
       await click("保存");
       await wait("已保存");
       await p.locator("article").last().getByText("测试连接").click();
@@ -187,7 +234,7 @@ async function verify(browser, width, height, scheme) {
     await verify(browser, 1366, 850, "light");
     await verify(browser, 390, 844, "dark");
     assert.deepEqual(errors, []);
-    console.log("宽窄屏、浅深色、键盘、加载、空态、鉴权、配置和任务切换通过");
+    console.log("宽窄屏、浅深色、400% 等效视口、键盘、加载、空态、鉴权、配置和任务切换通过");
   } finally {
     await browser.close();
   }

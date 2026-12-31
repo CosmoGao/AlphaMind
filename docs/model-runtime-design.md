@@ -8,9 +8,9 @@
 2. 在管理页输入管理员令牌。令牌只放在页面内存，退出或刷新即清除。仅供受信任的本机使用，保留回环绑定。管理认证只覆盖模型接口，合成快照等其他 API 未提供公网认证。
 3. 新增两个本地模拟服务 A、B，分别指定轻量和推理 ID，设 A 为默认。服务标识使用不含账户信息的小写字母、数字和短横线。测试连接后可从目录选择模型或手填。用「编辑」修改启停和默认项。停用后保留任务映射，调用标记不可用，不会回退到另一个服务。
 4. 在任务路由分别验证行业分析和个股分析，然后仅将行业改为 B，指定模型 ID 后再验证两项。在调用记录核对行业的服务、模型和路由版本，个股仍按 A 解析。可在停用 B 后验证行业失败，再切换至 A，从失败记录重试。
-5. 不需要外部服务即可执行 `bash scripts/verify_compose_e2e.sh`。脚本创建一次性项目，用独立随机凭据和回环端口，从空库升级，运行模拟、快照、保卷重建、回退到上一版再升级、可选 Runner 替身的调用与取消、密文回读，最后清理该项目资源。
+5. 不需要外部服务即可执行 `bash scripts/verify_compose_e2e.sh`。脚本创建一次性项目，用独立随机凭据和回环端口，从空库升级，运行模拟、快照、保卷重建、无损回退再升级、有损回退拒绝、可选 Runner 替身的凭据双向拒读、调用与取消、密文回读，最后清理该项目资源。
 
-可选浏览器验收需要本地 Chromium 和 Node.js 22。以下命令在独立工具目录安装 Playwright 驱动，浏览器只访问本轮随机回环端口。产物保留在已忽略的构建目录，均为合成示例。
+可选浏览器验收需要本地 Chromium 和 Node.js 22。以下命令在独立工具目录安装 Playwright 驱动，浏览器只访问本轮随机回环端口。浏览器检查还覆盖 400% 缩放对应的 320×180 和 360×225 两种 CSS 视口，验证键盘提交空表单后首个错误字段、错误提示和操作按钮可见，Esc 回焦。截图保留在已忽略的构建目录，均为合成示例。
 
 ```bash
 npm install --prefix build/browser --no-save playwright-core@1.66.1
@@ -30,7 +30,7 @@ NODE_PATH="$PWD/build/browser/node_modules" CHROME_BIN="$(command -v chromium)" 
 | `GET /routes`、`PUT /routes/{task}` | 返回显式路由、保存单项配置。可传 `expected_version`。运行时为空时继承全局，`model_id_override` 优先，否则按 `model_tier` 选择 |
 | `POST /invoke/{task}` | 接受空对象或可选 `snapshot_id`。发送合成验证文本，模拟服务另支持 `fault` 与 `delay_ms` |
 | `GET /logs` | 最近 100 条。可查实际请求服务、档位、模型、引擎、配置和路由版本、研究引用、快照、耗时、错误类别和重试来源。数据库保留全部追加记录 |
-| `POST /retry/{task}/{invocation_id}` | 仅对同任务的限额、超时或不可用记录人工重试。一个父记录仅可追加一次直接重试，失败后从最新记录重试。沿用研究引用和快照，重新解析路由 |
+| `POST /retry/{task}/{invocation_id}` | 仅对同任务且具有请求编号的限额、超时或不可用记录人工重试。一个父记录仅可追加一次直接重试，失败后从最新记录重试。沿用研究引用和快照，重新解析路由 |
 | `POST /cancel/{request_id}` | 通知隔离 Runner 取消对应的活动调用，记录错误类别 `cancelled`，不可重试。HTTP 依靠超时终止 |
 | `POST /verify` | 仅接受空配置或同一组合成演示配置，运行 M0 双服务验证并追加八条记录 |
 
@@ -52,12 +52,14 @@ NODE_PATH="$PWD/build/browser/node_modules" CHROME_BIN="$(command -v chromium)" 
 
 - 离线替身需为应用和 Runner 注入同一个独立随机的 `ALPHAMIND_RUNNER_TOKEN`（至少 32 字符），设 `ALPHAMIND_CLI_ENGINE=fixture`，通过 `docker compose --profile cli up -d --build --wait` 启动。管理页选择隔离 CLI 的本地替身引擎，使用 `fixture-light` 和 `fixture-deep`。手填 `fixture-slow` 可验证取消或 60 秒超时。
 - Runner 只接受固定结构的任务和取消请求，固定内部地址、独立内网、不发布端口、不接数据库网络，非 root、只读根、无额外能力。单进程单槽，探针占同一槽。每次以独立空工作目录、独立临时 HOME 和最小环境启动进程，标准输入传文本。标准错误丢弃，标准输出限 64 KiB。完成、取消、超时或异常均回收进程组并清理目录。
+- 可信 Runner 挂载只读凭据卷。每次启动子进程前由 [setpriv](https://man7.org/linux/man-pages/man1/setpriv.1.html) 应用 [Linux Landlock](https://docs.kernel.org/userspace-api/landlock.html) 规则。子进程及其后代只能读取系统运行文件、虚拟环境与本次临时目录，不能打开凭据文件或列出凭据目录，不继承父进程的其他文件描述符。规则限制实际打开操作，不隐藏文件元数据，不能仅用 `stat` 或 `access` 判断。只读挂载继续阻止对凭据卷的写入。
+- 运行该可选服务需要内核启用 Landlock，并由镜像提供支持 `--landlock-access` 和 `--landlock-rule` 的 `setpriv`。隔离器缺失或规则加载失败时调用不可用，不回退到直接执行。隔离验收仅在本轮专属空卷中写入两份权限为 `0400` 的随机标记。验证每个离线子进程只得到对应的环境值，实际打开两份文件都被拒绝。
 - 原生路径仅支持固定 `claude` 引擎。按 [CLI 参数说明](https://code.claude.com/docs/en/cli-reference) 使用最小模式、空工具集、额外禁用所有工具、严格空 MCP 配置、单轮和禁会话持久化。只取专属只读 `cli-auth` 卷内以服务标识命名的密钥文件，独立传给该次进程，不继承宿主登录目录、后台令牌或数据库设置。CLI 测试连接会调用轻量模型，目录取 `ALPHAMIND_CLI_MODELS` 逗号分隔清单。
 - 默认镜像不附带供应商程序，内部网络无公网出口。实际使用需要另行审核提供固定版本可执行文件 `/usr/local/bin/claude`、专属只读凭据和仅允许供应商的受控出口，并确认费用和数据外发权限。未联测真实供应商、账号、模型权限、真实限额或计费。离线验收不登录、不安装或执行供应商程序。
 
 ## 下游接入与迁移
 
-Web 壳层在 `src/alphamind/api/static/index.html`，可在导航区增加数据中心和研究卡入口，在 `main` 共用主题、焦点和滚动布局。模型管理区的鉴权与数据页分离，数据查询不依赖服务列表。主题使用 [Frontend Standard 语义令牌](https://github.com/CosmoGao/frontend-standard/blob/eea572d23dd1a9494dfbaaaf90e36431d22b0b69/tokens.css)。
+Web 壳层在 `src/alphamind/api/static/index.html`，可在导航区增加数据中心和研究卡入口，在 `main` 共用主题、焦点和滚动布局。模型管理区的鉴权与数据页分离，数据查询不依赖服务列表。主题使用 [Frontend Standard 语义令牌](https://github.com/CosmoGao/frontend-standard/blob/eea572d23dd1a9494dfbaaaf90e36431d22b0b69/tokens.css)。随包的 CSS 文件保留上游版权声明和来源，令牌定义不变。执行 `uv build --offline` 后用 `python3 scripts/verify_attribution.py` 核对源码、源码包和 wheel。
 
 研究卡先在独立事务完成快照读取和数值计算，再用可选解释补充该版本。只发送已经获准且在截止点可见的脱敏证据。示意代码中的 `request_id` 由任务层分配，同次提交复用。携带证据的重试需在服务端重建相同输入并传入 `retry_of`，校验摘要，管理页不直接重放。
 
@@ -81,4 +83,9 @@ def explain(snapshot_id, request_id, approved_facts):
 
 缺少默认配置、无效快照或重复提交会在传输前拒绝。调用方应保留数值和证据，按缺失或已存在的记录展示解释状态，禁止用推测补齐。研究卡需单独保存解释与生成时间并关联调用 ID，审计表不存提示或输出。
 
-迁移 `0002` 仅扩展模型表，旧日志新增字段为空。升级前先备份卷与独立密钥。回退需先停止应用和 Runner，在隔离副本用 `alembic downgrade 0001` 验证。旧版没有密文、CLI 引擎、请求 UUID 和证据摘要列，降级会丢弃这些新增字段并停用相关服务，保留原配置基础字段和旧版审计记录。重新升级用 `alembic upgrade head`，要恢复完整的新字段须从备份还原。
+### 升级与回退
+
+迁移 `0002` 仅扩展模型表。升级前停止应用和 Runner，分别备份数据库与独立密钥，先在隔离副本验证恢复。执行 `alembic upgrade head` 和 `alembic check`。旧日志的新字段为空，保留原记录用于审计。无法校验旧请求身份和输入时，页面不提供重试，接口返回 409。需要重新研究时请建立新的研究引用和请求编号。
+
+- 回退前停止写入，另行保留当前完整备份。在隔离副本执行 `alembic downgrade 0001`。迁移先锁定配置及日志表，无新增元数据时允许回退。可再次执行 `alembic upgrade head` 和 `alembic check`，核对旧配置版本与历史记录。
+- 任意记录含请求编号、证据摘要、引擎快照、加密凭据或 CLI 引擎时拒绝回退，版本与数据保持不变。继续使用当前版本时检查迁移和健康探针。必须使用旧版时，将**升级前**备份恢复到独立卷，核对旧版和对应时点的数据，再使用匹配的旧版应用。升级后的写入仍仅保存在新卷中。不要清空元数据、强行标记版本或覆盖新卷。

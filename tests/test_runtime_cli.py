@@ -22,7 +22,16 @@ def job(model="fixture-light"):
     )
 
 
+def test_isolator_required(monkeypatch, tmp_path):
+    monkeypatch.setenv("ALPHAMIND_CLI_ENGINE", "fixture")
+    monkeypatch.setattr(runner, "SETPRIV", str(tmp_path / "missing"))
+    assert asyncio.run(runner.run(job())) == {"failure": "unavailable"}
+    assert not runner._active
+
+
 def test_runner_boundary(monkeypatch):
+    # 主机只测离线替身协议和生命周期，容器内另测完整的内核隔离路径。
+    monkeypatch.setattr(runner, "sandbox", lambda folder: [])
     monkeypatch.setenv("ALPHAMIND_CLI_ENGINE", "fixture")
     value = secrets.token_urlsafe()
     monkeypatch.setenv("ALPHAMIND_RUNNER_TOKEN", value)
@@ -50,6 +59,7 @@ def test_runner_boundary(monkeypatch):
 
 
 def test_process_lifetime(monkeypatch, tmp_path):
+    monkeypatch.setattr(runner, "sandbox", lambda folder: [])
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     monkeypatch.setenv("ALPHAMIND_CLI_ENGINE", "fixture")
     monkeypatch.setenv("ALPHAMIND_DB_PASSWORD", secrets.token_hex())

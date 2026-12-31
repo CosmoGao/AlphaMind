@@ -105,6 +105,7 @@ def invoke(
         old = db.get(InvocationLog, retry_of)
         if (
             not old
+            or old.request_id is None
             or old.task_type != task
             or old.input_digest != evidence_hash
             or old.status not in ("rate_limited", "unavailable", "timeout")
