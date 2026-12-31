@@ -1,0 +1,39 @@
+name: M0
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: alphamind
+          POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-ephemeral
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U alphamind"
+          --health-interval 3s --health-timeout 3s --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 scripts/verify_public_diff.py --base origin/main
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.12.7"
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy src
+      - run: uv run pytest -v
+        env:
+          ALPHAMIND_TEST_PORT: ${{ job.services.postgres.ports[5432] }}
+          ALPHAMIND_TEST_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-ephemeral
