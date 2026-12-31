@@ -70,7 +70,8 @@ def test_placeholder():
     assert not check("doc.md", b"http://127.0.0.1:8000/docs")
 
 
-def test_real_git_index_and_worktree(tmp_path):
+@pytest.fixture
+def git_scanner(tmp_path):
     script = Path(__file__).resolve().parents[1] / "scripts" / "verify_public_diff.py"
 
     def git(*args):
@@ -96,6 +97,11 @@ def test_real_git_index_and_worktree(tmp_path):
         "-m",
         "base",
     )
+    return git, scan
+
+
+def test_real_git_index_and_worktree(tmp_path, git_scanner):
+    git, scan = git_scanner
     path = tmp_path / "demo file"
     path.write_text("Bearer " + "X" * 32)
     git("add", "demo file")
@@ -105,3 +111,25 @@ def test_real_git_index_and_worktree(tmp_path):
     assert scan("--staged").returncode == 0
     (tmp_path / "LICENSE").touch()
     assert scan("--base", "HEAD").returncode == 1
+
+
+@pytest.mark.parametrize("mode", [("--staged",), ("--base", "HEAD")], ids=["staged", "base"])
+@pytest.mark.parametrize(
+    ("content", "blocked"),
+    [
+        ("见 `/" + "home/demo/fixture`。", True),
+        ("目录：/" + "Users/example/repo", True),
+        ("日志（/" + "tmp/example）", True),
+        ("[说明](../docs/home/guide.md) 与 `./users/example`", False),
+        ("接口：`/api/v1/users/example`，详见 [说明](/docs)", False),
+    ],
+    ids=["inline", "colon", "brackets", "relative", "api"],
+)
+def test_markdown_paths(tmp_path, git_scanner, mode, content, blocked):
+    git, scan = git_scanner
+    (tmp_path / "guide.md").write_text(content, encoding="utf-8")
+    git("add", "guide.md")
+    result = scan(*mode)
+    assert result.returncode == int(blocked)
+    assert ("guide.md:1: 本机路径" in result.stdout) == blocked
+    assert content not in result.stdout

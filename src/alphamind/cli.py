@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from alphamind.config import engine
 from alphamind.db.base import Base
-from alphamind.domain.pit import verify_pit
+from alphamind.domain.pit import SnapshotConflict, verify_pit
 from alphamind.domain.synthetic import digest, seed
 from alphamind.llm.service import verify_models
 
@@ -30,8 +30,11 @@ def main() -> None:
     }
     parser.add_argument("command", choices=commands)
     args = parser.parse_args()
-    with Session(engine()) as db, db.begin():
-        result = commands[args.command](db)
+    try:
+        with Session(engine()) as db, db.begin():
+            result = commands[args.command](db)
+    except SnapshotConflict as exc:
+        parser.exit(1, f"{exc.code} {exc}\n")
     print(json.dumps(result, sort_keys=True, ensure_ascii=False))
 
 

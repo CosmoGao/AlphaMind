@@ -18,7 +18,7 @@ from alphamind.db.models import (
     SnapshotItem,
 )
 
-from .synthetic import T1, T2, digest, seed
+from .synthetic import T1, T2, digest, missing_phase, seed
 
 UNIVERSE = "synthetic-v1"
 
@@ -146,15 +146,44 @@ def read_snapshot(db: Session, snapshot_id: int) -> dict[str, Any]:
     }
 
 
+class SnapshotConflict(ValueError):
+    """只包含可直接展示的合成数据诊断。"""
+
+    def __init__(self, code: str, detail: str):
+        super().__init__(detail)
+        self.code = code
+
+
+def _checked_inputs(
+    db: Session, market: str, cutoff: datetime, existing: DecisionSnapshot | None
+) -> dict[str, Any]:
+    phase = missing_phase(db, market, cutoff)
+    if phase:
+        raise SnapshotConflict(
+            "missing_batch",
+            f"该截止点缺少合成批次，请先调用 POST /api/v1/snapshots/seed?phase={phase} 再重试。",
+        )
+    data = as_of(db, market, cutoff)
+    if existing and existing.snapshot_digest != data["snapshot_digest"]:
+        raise SnapshotConflict(
+            "snapshot_conflict",
+            "已冻结的快照与截止点重查摘要不一致，原记录已保留。"
+            f"请用 GET /api/v1/snapshots/{existing.id} 回读旧版，"
+            "用 GET /api/v1/snapshots/as-of 核对补导结果，"
+            "在独立空库重新冻结或运行 bash scripts/verify_compose_e2e.sh 验证。",
+        )
+    return data
+
+
 def freeze(db: Session, market: str, cutoff: datetime) -> int:
     if cutoff.tzinfo is None:
         raise ValueError("截止点必须带时区")
     db.execute(text("SELECT pg_advisory_xact_lock(1001)"))
     key = digest([UNIVERSE, market, cutoff.astimezone(UTC)])
     existing = db.scalar(select(DecisionSnapshot).filter_by(snapshot_key=key))
+    data = _checked_inputs(db, market, cutoff, existing)
     if existing:
         return existing.id
-    data = as_of(db, market, cutoff)
     if not data["items"]:
         raise ValueError("股票池为空，请先导入合成数据")
     snapshot = DecisionSnapshot(
@@ -185,6 +214,9 @@ def freeze(db: Session, market: str, cutoff: datetime) -> int:
 
 def baseline(db: Session, snapshot_id: int) -> dict[str, Any]:
     data = read_snapshot(db, snapshot_id)
+    # 旧版提前冻结的记录仍可审计，但不可据此生成新的基线。
+    snapshot = db.get_one(DecisionSnapshot, snapshot_id)
+    _checked_inputs(db, snapshot.market, snapshot.decision_cutoff_at, snapshot)
     scores = {}
     for item in data["items"]:
         if item["latest_bar_id"] is None or not item["facts"]:

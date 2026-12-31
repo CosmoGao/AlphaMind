@@ -19,7 +19,8 @@ RULES = {
         r"|-----BEGIN [A-Z ]*PRIVATE KEY-----|://[^/\s:@]+:[^/\s@]+@"
     ),
     "本机路径": re.compile(
-        r"(?i)file:/{2}|(?:^|[\s\"'=:(])/(?:home|users|root|tmp|mnt|media|volumes|srv|opt|run/user|private|etc)/"
+        # 排除相对路径、链接和 API 中的中间段，允许反引号与中文标点引出根路径。
+        r"(?i)file:/{2}|(?<![\w./~}\]-])/(?:home|users|root|tmp|mnt|media|volumes|srv|opt|run/user|private|etc)/"
         r"|(?:^|[^a-z])[a-z]:[\\/](?!/)"
     ),
     "非公开地址": re.compile(

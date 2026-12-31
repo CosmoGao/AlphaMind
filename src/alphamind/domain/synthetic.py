@@ -21,6 +21,7 @@ from alphamind.db.models import (
 Market = Literal["HK", "US", "CN_A"]
 Phase = Literal["initial", "later"]
 T1 = datetime(2025, 4, 4, 22, tzinfo=UTC)
+QUARTER_AVAILABLE_AT = datetime(2025, 5, 2, 10, tzinfo=UTC)
 T2 = datetime(2025, 5, 2, 22, tzinfo=UTC)
 LISTINGS = (
     ("HK", "SYN-DUAL", "HKD", 200, 12),
@@ -32,6 +33,31 @@ LISTINGS = (
 def digest(value: object) -> str:
     payload = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str, allow_nan=False)
     return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _batch_key(market: str, phase: Phase) -> str:
+    return f"demo-{market}-{phase}-v1"
+
+
+def missing_phase(db: Session, market: str, cutoff: datetime) -> Phase | None:
+    # A 股和港股共享发行人，两期财报都随香港批次导入。
+    initial = {_batch_key(market, "initial")}
+    if market == "CN_A" and cutoff >= T1:
+        initial.add(_batch_key("HK", "initial"))
+    later = _batch_key("HK", "later")
+    completed = set(
+        db.scalars(
+            select(IngestionRun.idempotency_key).where(
+                IngestionRun.idempotency_key.in_(initial | {later}),
+                IngestionRun.status == "succeeded",
+            )
+        )
+    )
+    if not initial.issubset(completed):
+        return "initial"
+    if market in ("HK", "CN_A") and cutoff >= QUARTER_AVAILABLE_AT and later not in completed:
+        return "later"
+    return None
 
 
 def _batch(market: str, close: int, phase: Phase, trading_currency: str) -> list[dict[str, Any]]:
@@ -55,7 +81,7 @@ def _batch(market: str, close: int, phase: Phase, trading_currency: str) -> list
 
     if phase == "later":
         return [
-            metric("2025Q1", date(2025, 3, 31), 80, 1, datetime(2025, 5, 2, 10, tzinfo=UTC)),
+            metric("2025Q1", date(2025, 3, 31), 80, 1, QUARTER_AVAILABLE_AT),
             metric("2024FY", date(2024, 12, 31), 125, 2, T2),
         ]
     times = {
@@ -125,7 +151,7 @@ def seed(db: Session, phase: Phase = "initial") -> dict[str, int]:
         source_key = f"demo-{market}"
         rows = _batch(market, close, phase, currency)
         payload = digest([source_key, rows])
-        key = f"{source_key}-{phase}-v1"
+        key = _batch_key(market, phase)
         run = db.scalar(select(IngestionRun).filter_by(idempotency_key=key))
         if run:
             if run.payload_sha256 != payload:
