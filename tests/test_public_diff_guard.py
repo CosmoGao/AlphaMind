@@ -27,6 +27,14 @@ def test_files(name):
     assert check(name, b"test")
 
 
+def test_only_official_root_license_allowed():
+    data = (Path(__file__).resolve().parents[1] / "LICENSE").read_bytes()
+    assert not check("LICENSE", data)
+    assert check("LICENSE", data.replace(b"Version 2.0", b"Version 2.1"))
+    for name in ("license", "LICENSE.md", "doc/LICENSE", "COPYING"):
+        assert check(name, data)
+
+
 @pytest.mark.parametrize(
     "content",
     [

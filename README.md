@@ -68,3 +68,9 @@ uv run uvicorn alphamind.api.app:app --host 127.0.0.1 --port 8000 --no-access-lo
 ## 设计与贡献
 
 [架构与 PIT](docs/architecture-m0.md) · [模型契约](docs/model-runtime-design.md) · [数据覆盖](docs/data-coverage.md) · [实验草案](docs/experiment-m0.md) · [贡献指南](CONTRIBUTING.md) · [开发约束](AGENTS.md)
+
+## 许可与数据使用
+
+AlphaMind 自有代码和文档采用 [Apache-2.0 许可证](LICENSE)。第三方依赖仍适用各自的许可证和权利声明。
+
+本项目的许可证不授予外部行情、财报等数据的使用或再分发权。采集、存储或分享数据前，请核对相应数据源的授权范围。
