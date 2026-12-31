@@ -63,7 +63,7 @@ uv run --locked pytest -q tests/test_probe_daily.py
 uv run --locked python scripts/probe_daily.py --live
 ```
 
-网络操作超时 10 秒，响应上限 128 KiB，不跟随重定向，不重试。声明长度超限时直接返回 `response_too_large`。按 [RFC 9112 §6.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3) 核对定长响应的字节数，实收不足时即使 JSON 已闭合也返回 `transport_error`，不输出行数或采集时刻。
+网络操作超时 10 秒，响应上限 128 KiB，不跟随重定向，不重试。声明长度超限时直接返回 `response_too_large`。按 [RFC 9112 §6.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3) 核对定长响应的字节数，实收不足时即使 JSON 已闭合也返回 `transport_error`，不输出行数或采集时刻。分块传输按 [RFC 9112 §7.1](https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1) 核对每块长度、分隔符、零长度末块、可选尾字段和最终空行。尾部提前断开也归为 `transport_error`。解码正文及分块行与尾字段分别限 128 KiB。
 
 只接受 1–100 行，逐行核验日期唯一且格式有效、四价为正且开收盘在高低区间内、成交量为非负整数。成功仅输出来源标识、行数和时间字段。任何一行失败均拒绝整批，退出码为 1，只向标准错误输出分类。遇到 `access_denied`、`rate_limited` 或 `provider_message` 时停止，先核实访问条件及配额，不绕过限制。
 

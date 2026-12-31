@@ -1,7 +1,8 @@
 """只用内置样例和合成供应方选列，校验源文件与授权边界。"""
 
 import json
-from datetime import UTC, datetime
+from copy import deepcopy
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -11,19 +12,28 @@ from alphamind.sources.__main__ import main
 from alphamind.sources.common import SourceError
 from alphamind.sources.contracts import Daily, Fact, Grant, instant
 from alphamind.sources.examples import example
-from alphamind.sources.files import MAX_FILE_BYTES, check_file, read_for_storage
+from alphamind.sources.files import MAX_FILE_BYTES, check_file, read_for_storage, synthetic_batch
 
 
 def local(market="US", kind="daily"):
     return {**example(market, kind), "source_key": "local-test"}
 
 
-def grant(market="US", kind="daily", source="local-test", validate=True, retain=True):
+def grant(
+    market="US",
+    kind="daily",
+    source="local-test",
+    validate=True,
+    retain=True,
+    data_class="verified_real",
+):
+    # 仅模拟外部台账的授权决定，输入始终由合成样例生成。
     return Grant(
         source_key=source,
         market=market,
         kind=kind,
         evidence_id="offline-proof",
+        data_class=data_class,
         can_validate=validate,
         can_retain=retain,
     )
@@ -48,6 +58,7 @@ def test_standard_round_trip_visible_revision(tmp_path, market, kind, capsys):
         "market": market,
         "kind": kind,
         "mode": "synthetic",
+        "data_class": "synthetic",
         "rows": 2,
         "revisions": 1,
         "visible": 1,
@@ -124,6 +135,7 @@ def test_check_does_not_print_file_data_or_untrusted_errors(tmp_path, capsys):
     result = json.loads(capsys.readouterr().out)
     assert (
         result["mode"] == "local_check"
+        and result["data_class"] == "pending_authorization"
         and not result["retain"]
         and "private-marker" not in str(result)
     )
@@ -207,6 +219,9 @@ def test_local_calendar_and_dst(tmp_path):
     with pytest.raises(SourceError, match="invalid_date"):
         read_for_storage(write(tmp_path, payload), grant())
     row["published_at"] = "2024-03-15T04:00:00Z"
+    with pytest.raises(SourceError, match="before_close"):
+        read_for_storage(write(tmp_path, payload), grant())
+    row["published_at"] = "2024-03-15T20:00:00Z"
     assert read_for_storage(write(tmp_path, payload), grant()).records
     payload["timezone"] = "Asia/Shanghai"
     with pytest.raises(SourceError, match="market_mismatch"):
@@ -408,3 +423,152 @@ def test_sec_amendment_cannot_replace_unseen_original(tmp_path):
     batch = read_for_storage(write(tmp_path, payload), grant("US", "fact"))
     assert batch.as_of(instant("2024-03-18T20:45:00Z"))[0].value == Decimal("123.50")
     assert batch.as_of(instant("2024-03-18T21:00:00Z"))[0].value == 122
+
+
+@pytest.mark.parametrize(
+    ("market", "close"),
+    [
+        ("US", "2024-03-15T16:00:00-04:00"),
+        ("US", "2024-01-10T16:00:00-05:00"),
+        ("HK", "2024-03-15T16:10:00+08:00"),
+        ("CN_A", "2024-03-15T15:00:00+08:00"),
+    ],
+)
+def test_publication_cannot_precede_local_close(tmp_path, market, close):
+    payload = projected(market, "daily")
+    row = payload["records"][0]
+    if market == "US":
+        row["trade_date"] = close[:10]
+    cutoff = instant(close)
+    just_before = cutoff - timedelta(microseconds=1)
+    for early in [close[:10] + "T00:00:00" + close[-6:], just_before.isoformat()]:
+        row["published_at"] = row["available_at"] = early
+        with pytest.raises(SourceError, match="before_close"):
+            read_for_storage(write(tmp_path, payload), grant(market))
+    row["published_at"] = row["available_at"] = close
+    batch = read_for_storage(write(tmp_path, payload), grant(market))
+    assert not batch.as_of(just_before)
+    assert batch.as_of(cutoff) == batch.records
+
+
+@pytest.mark.parametrize(("market", "close"), [("US", "13:00:00-04:00"), ("HK", "12:10:00+08:00")])
+def test_half_day_requires_external_calendar(tmp_path, market, close):
+    payload = projected(market, "daily")
+    row = payload["records"][0]
+    row["published_at"] = row["available_at"] = f"2024-03-15T{close}"
+    path = write(tmp_path, payload)
+    with pytest.raises(SourceError, match="before_close"):
+        check_file(path, grant(market))
+    # 模拟外部日历，不声明实际交易日为半日市。
+    dates = frozenset({date(2024, 3, 15)})
+    assert check_file(path, grant(market), half_days=dates)["rows"] == 1
+    assert len(read_for_storage(path, grant(market), half_days=dates).records) == 1
+    row["published_at"] = (instant(row["published_at"]) - timedelta(seconds=1)).isoformat()
+    with pytest.raises(SourceError, match="before_close"):
+        read_for_storage(write(tmp_path, payload), grant(market), half_days=dates)
+
+
+@pytest.mark.parametrize("market", ["US", "HK", "CN_A"])
+@pytest.mark.parametrize("kind", ["daily", "fact"])
+def test_source_identity_cannot_be_remapped(tmp_path, market, kind):
+    payload = projected(market, kind)
+    original = payload["records"][0]
+    internal_id = "security_id" if kind == "daily" else "issuer_id"
+    payload.update(records=[original, original | {internal_id: "SYN-OTHER"}], row_count=2)
+    with pytest.raises(SourceError, match="identity_conflict"):
+        read_for_storage(write(tmp_path, payload), grant(market, kind))
+
+
+@pytest.mark.parametrize("other_listing", [True, False])
+def test_source_identity_distinguishes_symbol_and_day(tmp_path, other_listing):
+    payload = projected("HK", "daily")
+    other = deepcopy(payload["records"][0])
+    if other_listing:
+        other["security_id"] = "SYN-OTHER"
+        other["fields"]["ts_code"] = "99999.HK"
+    else:
+        other["fields"]["trade_date"] = "20240314"
+    payload["records"].append(other)
+    payload["row_count"] = 2
+    batch = read_for_storage(write(tmp_path, payload), grant("HK"))
+    assert len(batch.as_of(instant("2024-03-16T03:00:00Z"))) == 2
+
+
+@pytest.mark.parametrize("kind", ["daily", "fact"])
+def test_record_hash_canonical_content_and_scope(tmp_path, kind):
+    payload = projected("US", kind)
+    row = payload["records"][0]
+    amount = "val" if kind == "fact" else "4. close"
+
+    def digest():
+        batch = read_for_storage(write(tmp_path, payload), grant("US", kind, payload["source_key"]))
+        record = batch.records[0]
+        assert record.record_hash == record.model_dump(mode="json")["record_hash"]
+        return record.record_hash
+
+    original = digest()
+    assert len(original) == 64 and original == digest()
+    row["fields"][amount] += "00"
+    row["published_at"] = "2024-03-15T17:00:00-04:00"
+    row["collected_at"] = "2024-03-17T02:00:00Z"
+    assert original == digest()
+    row["fields"][amount] = "2.55" if kind == "daily" else "123.55"
+    changed = digest()
+    assert changed != original
+    payload["source_key"] = "local-other"
+    assert changed != digest()
+
+
+@pytest.mark.parametrize("data_class", ["synthetic", "pending_authorization", "probe_only"])
+def test_classification_blocks_retention_even_with_flags(tmp_path, data_class):
+    unverified = grant(data_class=data_class)
+    assert unverified.can_retain and unverified.can_validate
+    with pytest.raises(SourceError, match="retention_denied"):
+        read_for_storage(tmp_path / "absent", unverified)
+
+
+def test_automatic_access_is_independent_and_off_by_default(tmp_path):
+    defaults = Grant(market="HK", kind="fact", source_key="local-test", evidence_id="offline-proof")
+    assert defaults.data_class == "pending_authorization"
+    assert not defaults.can_validate and not defaults.can_auto_access
+    assert not grant().can_auto_access
+    auto = Grant(**(defaults.model_dump() | {"can_auto_access": True}))
+    with pytest.raises(SourceError, match="access_denied"):
+        check_file(tmp_path / "absent", auto)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("data_class", "verified_real"),
+        ("can_auto_access", True),
+        ("record_hash", "0" * 64),
+        ("half_days", ["2024-03-15"]),
+    ],
+)
+def test_untrusted_file_cannot_declare_scope_or_hash(tmp_path, field, value):
+    payload = local()
+    for target in (payload, payload["records"][0]):
+        target[field] = value
+        with pytest.raises(SourceError, match="invalid_columns"):
+            read_for_storage(write(tmp_path, payload), grant())
+        del target[field]
+
+
+def test_sec_cik_belongs_to_one_issuer_across_periods(tmp_path):
+    payload = projected("US", "fact")
+    other = deepcopy(payload["records"][0])
+    other["fields"].update(start="2022-01-01", end="2022-12-31", accn="0000000000-00-000002")
+    payload["records"].append(other)
+    payload["row_count"] = 2
+    accepted = grant("US", "fact")
+    assert len(read_for_storage(write(tmp_path, payload), accepted).records) == 2
+    other["issuer_id"] = "SYN-OTHER"
+    with pytest.raises(SourceError, match="identity_conflict"):
+        read_for_storage(write(tmp_path, payload), accepted)
+
+
+def test_v1_record_hash_reference():
+    # 以契约独立重算内置合成原版，防止序列化口径无意漂移。
+    row = synthetic_batch("US", "fact").records[0]
+    assert row.record_hash == "30299092bf5131469cd19cc92cd5d4bc58a2f985b4fd6db1afc81e2bf2e20c55"

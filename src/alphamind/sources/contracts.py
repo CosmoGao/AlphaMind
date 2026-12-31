@@ -1,20 +1,26 @@
 """按来源、市场和数据类型隔离一批记录。所有时间在边界转为 UTC。"""
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from typing import Annotated, Literal, Self
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, computed_field, model_validator
 
 from .common import SourceError
 
 type Market = Literal["US", "HK", "CN_A"]
 type Kind = Literal["daily", "fact"]
+type DataClass = Literal["verified_real", "probe_only", "synthetic", "pending_authorization"]
 ZONES = {"US": "America/New_York", "HK": "Asia/Hong_Kong", "CN_A": "Asia/Shanghai"}
 CURRENCIES = {"US": "USD", "HK": "HKD", "CN_A": "CNY"}
+# 常规日线的最早公开边界。港股收市竞价取随机收市窗口的末端。
+REGULAR_CLOSE = {"US": time(16), "HK": time(16, 10), "CN_A": time(15)}
+HALF_DAY_CLOSE = {"US": time(13), "HK": time(12, 10)}
 
 
 def instant(value: object) -> datetime:
@@ -70,6 +76,8 @@ class Grant(Scope):
     """由外部已复核的权限台账提供，文件没有声明权限的入口。"""
 
     evidence_id: Identifier
+    data_class: DataClass = "pending_authorization"
+    can_auto_access: bool = False
     can_validate: bool = False
     can_retain: bool = False
     can_derive: bool = False
@@ -77,7 +85,19 @@ class Grant(Scope):
     can_redistribute: bool = False
 
 
-class Revision(StrictModel):
+def _canonical(value: object) -> str:
+    if isinstance(value, Decimal):
+        # 不经浮点和 Decimal 上下文舍入，消除无意义的尾零和负零。
+        if not value:
+            return "0"
+        digits = format(value, "f")
+        return digits.rstrip("0").rstrip(".") if "." in digits else digits
+    if isinstance(value, date):
+        return value.isoformat()
+    raise TypeError("unsupported_value")
+
+
+class Revision(Scope):
     issuer_id: Identifier
     source_symbol: Identifier
     currency: Literal["USD", "CNY", "HKD"]
@@ -88,6 +108,14 @@ class Revision(StrictModel):
     revision_no: int = Field(ge=1)
     source_version: Identifier
     supersedes: Identifier | None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def record_hash(self) -> str:
+        """以标准化版本内容判重，同一版本的再次采集不改变摘要。"""
+        fields = self.model_dump(exclude={"record_hash", "collected_at"})
+        body = json.dumps({"v1": fields}, sort_keys=True, separators=(",", ":"), default=_canonical)
+        return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
     @model_validator(mode="after")
     def check_revision(self) -> Self:
@@ -152,9 +180,13 @@ class Fact(Revision):
 type Record = Daily | Fact
 
 
-def validate_records(scope: Scope, records: tuple[Record, ...]) -> tuple[Record, ...]:
+def validate_records(
+    scope: Scope, records: tuple[Record, ...], half_days: frozenset[date]
+) -> tuple[Record, ...]:
     zone = ZoneInfo(ZONES[scope.market])
     owners: dict[str, str] = {}
+    # 在单一来源、市场和类型内，独立检查来源标识到内部对象的映射。
+    source_owners: dict[tuple[object, ...], str] = {}
     previous: dict[tuple[object, ...], Record] = {}
     seen: set[tuple[object, ...]] = set()
     ordered = tuple(sorted(records, key=lambda r: (r.key, r.revision_no)))
@@ -167,10 +199,23 @@ def validate_records(scope: Scope, records: tuple[Record, ...]) -> tuple[Record,
             if owners.setdefault(row.security_id, row.issuer_id) != row.issuer_id:
                 raise SourceError("identity_conflict")
             day = row.trade_date
+            source_key: tuple[object, ...] = (row.source_symbol, day)
+            owner = row.security_id
         else:
             day = row.period_end
-        if day > row.published_at.astimezone(zone).date():
+            source_key = (row.source_symbol, row.metric_code, row.period_start, day)
+            owner = row.issuer_id
+        if source_owners.setdefault(source_key, owner) != owner:
+            raise SourceError("identity_conflict")
+        published = row.published_at.astimezone(zone)
+        if day > published.date():
             raise SourceError("invalid_date")
+        if isinstance(row, Daily) and day == published.date():
+            close = REGULAR_CLOSE[scope.market]
+            if day in half_days:
+                close = HALF_DAY_CLOSE.get(scope.market, close)
+            if published.time() < close:
+                raise SourceError("before_close")
         prior = previous.get(row.key)
         version = (*row.key, row.source_version)
         if version in seen or (prior and prior.revision_no == row.revision_no):

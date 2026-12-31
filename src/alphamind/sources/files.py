@@ -1,7 +1,7 @@
 """校验与留存走不同入口。只在完整批次校验通过后一次性交付。"""
 
 import re
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal
@@ -162,7 +162,9 @@ def _asia_fields(batch: _Envelope, fields: dict[str, object]) -> dict[str, objec
     return mapped
 
 
-def _normalize(payload: dict[str, object], grant: Grant) -> Batch:
+def _normalize(
+    payload: dict[str, object], grant: Grant, half_days: frozenset[date] = frozenset()
+) -> Batch:
     try:
         batch = _Envelope.model_validate(payload)
         if (batch.source_key, batch.market, batch.kind) != (
@@ -176,21 +178,36 @@ def _normalize(payload: dict[str, object], grant: Grant) -> Batch:
         if batch.row_count != len(batch.records):
             raise SourceError("count_mismatch")
         model = Daily if batch.kind == "daily" else Fact
-        rows: tuple[Record, ...] = tuple(
-            model.model_validate(_project_fields(batch, row)) for row in batch.records
-        )
-        rows = validate_records(batch, rows)
+        scope = {"source_key": batch.source_key, "market": batch.market, "kind": batch.kind}
+        rows: list[Record] = []
+        cik_owners: dict[str, str] = {}
+        for row in batch.records:
+            if scope.keys() & row.keys():
+                raise SourceError("invalid_columns")
+            record = model.model_validate(scope | _project_fields(batch, row))
+            # 同一 CIK 跨报告期仍指向同一申报人。交易代码可能复用，不能套用此规则。
+            if (
+                batch.layout == "sec_revenues"
+                and cik_owners.setdefault(record.source_symbol, record.issuer_id)
+                != record.issuer_id
+            ):
+                raise SourceError("identity_conflict")
+            rows.append(record)
+        validated = validate_records(batch, tuple(rows), half_days)
     except ValidationError:
         raise SourceError("invalid_columns") from None
     except OverflowError:
         raise SourceError("invalid_time") from None
-    return Batch(grant, batch.timezone, batch.layout, rows)
+    return Batch(grant, batch.timezone, batch.layout, validated)
 
 
-def _read(path: Path, grant: Grant) -> Batch:
-    if not grant.can_validate or (
-        grant.source_key != "synthetic" and not grant.source_key.startswith("local-")
-    ):
+def _read(path: Path, grant: Grant, half_days: frozenset[date]) -> Batch:
+    synthetic = grant.source_key == "synthetic" and grant.data_class == "synthetic"
+    local = grant.source_key.startswith("local-") and grant.data_class in (
+        "verified_real",
+        "pending_authorization",
+    )
+    if not grant.can_validate or not (synthetic or local):
         raise SourceError("access_denied")
     try:
         if not path.is_file():
@@ -201,26 +218,38 @@ def _read(path: Path, grant: Grant) -> Batch:
         raise SourceError("file_error") from None
     if len(body) > MAX_FILE_BYTES:
         raise SourceError("file_too_large")
-    return _normalize(decode_object(body), grant)
+    return _normalize(decode_object(body), grant, half_days)
 
 
 def synthetic_batch(market: Market, kind: Kind) -> Batch:
     grant = Grant(
-        source_key="synthetic", market=market, kind=kind, evidence_id="built-in", can_validate=True
+        source_key="synthetic",
+        market=market,
+        kind=kind,
+        evidence_id="built-in",
+        data_class="synthetic",
+        can_validate=True,
     )
     return _normalize(example(market, kind), grant)
 
 
-def read_for_storage(path: Path, grant: Grant) -> Batch:
+def read_for_storage(
+    path: Path, grant: Grant, *, half_days: frozenset[date] = frozenset()
+) -> Batch:
     """仅返回获准留存的本地标准记录，不执行任何数据库写入。"""
-    if not grant.can_retain or not grant.source_key.startswith("local-"):
+    if (
+        grant.data_class != "verified_real"
+        or not grant.can_retain
+        or not grant.source_key.startswith("local-")
+    ):
         raise SourceError("retention_denied")
-    return _read(path, grant)
+    return _read(path, grant, half_days)
 
 
 def summary(batch: Batch, cutoff: datetime | None = None) -> dict[str, object]:
     result: dict[str, object] = {
         "mode": "synthetic" if batch.grant.source_key == "synthetic" else "local_check",
+        "data_class": batch.grant.data_class,
         "market": batch.grant.market,
         "kind": batch.grant.kind,
         "rows": len(batch.records),
@@ -234,5 +263,11 @@ def summary(batch: Batch, cutoff: datetime | None = None) -> dict[str, object]:
     return result
 
 
-def check_file(path: Path, grant: Grant, cutoff: datetime | None = None) -> dict[str, object]:
-    return summary(_read(path, grant), cutoff)
+def check_file(
+    path: Path,
+    grant: Grant,
+    cutoff: datetime | None = None,
+    *,
+    half_days: frozenset[date] = frozenset(),
+) -> dict[str, object]:
+    return summary(_read(path, grant, half_days), cutoff)

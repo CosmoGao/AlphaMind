@@ -24,7 +24,7 @@ uv run --locked pytest -q tests/test_probe_daily.py tests/test_sources.py tests/
 uv run --locked python -m alphamind.sources --market CN_A --kind daily --file "$INPUT_FILE" --authorized-source "$SOURCE_KEY"
 ```
 
-仅 `--live fdic` 或 `--live alpha-daily` 两组完整参数会联网，核对[使用条件](data-coverage.md)后才可手动执行。后者与原日线脚本共用固定示例。结果为 `mode=probe` 且 `retain=false`，没有导出原始响应或转为文件批次的入口。
+仅 `--live fdic` 或 `--live alpha-daily` 两组完整参数会联网，核对[使用条件](data-coverage.md)后才可手动执行。后者与原日线脚本共用固定示例。结果为 `mode=probe`、`data_class=probe_only` 且 `retain=false`，没有导出原始响应或转为文件批次的入口。
 
 ## 文件与时点
 
@@ -43,6 +43,28 @@ UTF-8 JSON 对象，至多 8 MiB、1 至 10,000 行。用 `--sample` 查看完�
 
 交易日或期末不得晚于公开时刻在该市场对应的日期。价格、财务金额均为十进制字符串，整数部分至多 24 位，小数至多 10 位。只接受明确的零，不将空值、停牌或缺行解释为零。未知字段、缺列、错类型、重复 JSON 键、断链、同键同版重复均拒绝整批。
 
+### 日线形成时间
+
+日线的 `published_at` 不得早于当地收市边界，收市前发布返回 `before_close`。拒绝这批输入，不修改原时间。即使收市也必须到达该版的实际 `available_at`，采集时刻不参与选版。
+
+| 市场 | 常规日线最早公开时间（当地） | 可信日历确认的半日市 |
+|---|---|---|
+| [US 常规交易](https://www.nyse.com/trade/hours-calendars) | 16:00，按纽约时区计算夏冬令时 | 13:00 |
+| [HK 收市竞价](https://www.hkex.com.hk/services/trading-hours-and-severe-weather-arrangements/trading-hours/securities-market?sc_lang=en) | 16:10 | 12:10 |
+| [CN_A 收盘集合竞价](https://www.szse.cn/www/investor/knowledge/stock/deal/t20191204_572383.html) | 15:00 | 不提前 |
+
+港股取随机收市窗口末端，可能保守拒绝已在窗口内收市的记录。数据中心可向 `check_file` 和 `read_for_storage` 传入关键字参数 `half_days=frozenset({day})`，其中 `day` 为本市场日历核实过的当地 `datetime.date`。默认和命令行都按常规时段检查，文件不得自行指定半日市。此检查不能证明当天开市或证券可交易。其他特殊时段需另核。
+
+### 来源标识和版本摘要
+
+同一来源、市场和类型内，日线的来源代码与交易日只能映射到一个证券。财报的来源标识、指标、期初与期末只能映射到一个发行人。[SEC CIK](https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data) 在同批不同报告期也须对应同一申报人。换内部编号不能重复接收同一来源事实。允许同一发行人的不同上市证券、同一证券不同交易日、同一报表的不同指标。读入器检查批内冲突，数据中心仍须用历史主数据复核跨批映射。
+
+标准记录及其序列化结果包含 `record_hash`，只由程序计算。算法为 SHA-256，输出 64 位小写十六进制。按如下约定重算。
+
+1. 取标准化记录的全部字段，包括从批头注入的 `source_key`、`market`、`kind`、身份、证据编号、量价或财务值、版本及公开与可用时刻。排除 `record_hash` 自身和 `collected_at`，重采同版保留采集审计且摘要不变。文件路径、布局和授权位不属于记录内容。
+2. 日期用 ISO 日期字符串，时刻转 UTC 后用 Python `isoformat()`（偏移 `+00:00`）。金额、价格为不带指数的字符串，去小数尾零和多余小数点，负零归为 `"0"`。整数和空值保留 JSON 类型。
+3. 以 `{"v1": 标准字段对象}` 为结构，键名排序，紧凑 JSON、UTF-8 编码后取摘要。金额、来源、内部归属或版本证据变化均会改变摘要。摘要用于比对内容，不能证明授权或来源真实性。
+
 ## 本地选列适配
 
 除 `standard` 外，下列布局将来源选列放进每行的 `fields` 对象，替换对应的标准字段。**其他身份、版本、时点和证据仍须随行提供**。不得在外层重写映射结果。每种布局的合成输入见 `tests/test_sources.py` 的 `projected`。只适配下列明示口径，未验证真实导出或获得供应商使用权。
@@ -60,8 +82,8 @@ UTF-8 JSON 对象，至多 8 MiB、1 至 10,000 行。用 `--sample` 查看完�
 
 ## 交给数据中心
 
-- `alphamind.sources.files.synthetic_batch(market, kind)` 返回内置合成批次。仅在隔离合成空间演示。真实路径通过可信台账创建 `alphamind.sources.contracts.Grant`，按来源、市场、类型和授权证据编号绑定。所有用途默认关闭，文件不能声明权限。前缀和手动参数只标明操作范围，授权原件、有效期和用途须由接入方复核。
-- `check_file(path, grant, cutoff=None)` 需要 `can_validate`，只返回摘要。`read_for_storage(path, grant)` 额外要求 `can_retain`，返回不可变 `Batch`，不写库。后续派生、展示及再分发要分别检查 `batch.grant` 的 `can_derive`、`can_display`、`can_redistribute`。严禁直接把文件字段传给权限构造器。
+- `alphamind.sources.files.synthetic_batch(market, kind)` 返回内置合成批次。仅在隔离合成空间演示。真实路径通过可信台账创建 `alphamind.sources.contracts.Grant`，按来源、市场、类型和授权证据编号绑定。所有用途默认关闭，文件不能声明分级或权限。`data_class` 默认 `pending_authorization`（待授权），另有 `synthetic`（合成）、`probe_only`（仅试通）和 `verified_real`（已核实实源）。本地命令即使有单次校验权也保持待授权，不自动提升分级。`can_auto_access` 单独表示自动访问权，默认关闭，既不由本地校验或手动试通推得，也不会触发任务。前缀和手动参数只标明操作范围，授权原件、有效期和用途须由接入方复核。
+- `check_file(path, grant, cutoff=None)` 需要 `can_validate`，只返回摘要。`read_for_storage(path, grant)` 额外要求来源分级为 `verified_real` 且具有 `can_retain`，返回不可变 `Batch`，不写库。后续派生、展示及再分发要分别检查 `batch.grant` 的 `can_derive`、`can_display`、`can_redistribute`。严禁直接把文件字段传给权限构造器。
 - 保存 `batch.records` 的全量版本和授权引用。来源、市场、类型内，日线以证券和交易日为键，财报以发行人、指标、期初、期末为键。跨批同键同版同内容幂等，不同内容冲突回滚。更正只追加，关联前版。调用 `batch.as_of(cutoff)` 先按公开且可用筛选，再按键取最高版。冻结后保存选中记录 ID，旧快照按原 ID 回读。
 - 主数据另供证券、发行人、交易所、历史代码、币种、上市区间、每手股数和交易日历。行业归属要有分类版本、有效区间、纳入剔除及公布和可用时点。退市另供最后交易、终止上市、结算与转板。停复牌要有起止时段和来源。分红拆股要有公告、登记、除权、生效、到账、金额与币种或比例，以及各自修订链。缺任何配套批次须报告缺口，不能用当前成分或复权值回填。
 - 本批次没有成交额、复权因子和可交易状态的保证。现有合成表的非空字段、精度及全时段价格约束未必适用，集成时先核口径，禁止填常数、截断、改价或直接灌入合成表。按历史证券池和日历核对应有行数后才能报告缺失率。

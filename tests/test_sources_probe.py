@@ -1,4 +1,6 @@
 import json
+from http.client import HTTPResponse
+from io import BytesIO
 from unittest.mock import MagicMock
 
 import pytest
@@ -75,6 +77,7 @@ def test_fdic_one_request_summary(connection, response, capsys):
     assert out.pop("collected_at").endswith("+00:00")
     assert out == {
         "mode": "probe",
+        "data_class": "probe_only",
         "source": "fdic_bankfind_financials",
         "market": "US",
         "kind": "fact",
@@ -151,3 +154,61 @@ def test_daily_probe_timezone(connection, response, capsys, zone):
         assert main(["--live", "alpha-daily"]) == 1
         assert capsys.readouterr().err == "invalid_payload\n"
     connection.return_value.request.assert_called_once()
+
+
+def chunked(connection, data):
+    sock = MagicMock()
+    sock.makefile.return_value = BytesIO(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + data
+    )
+    response = HTTPResponse(sock)
+    response.begin()
+    connection.return_value.getresponse.return_value = response
+
+
+@pytest.mark.parametrize("trailer", [b"", b"X-Example: private-marker\r\nX-Empty:\r\n"])
+def test_chunked_requires_every_byte_including_trailer(connection, capsys, trailer):
+    body = financials()
+    wire = (
+        b'1;label="private-marker"\r\n'
+        + body[:1]
+        + b"\r\n"
+        + b"%X\r\n" % (len(body) - 1)
+        + body[1:]
+        + b"\r\n0\r\n"
+        + trailer
+        + b"\r\n"
+    )
+    # 包含截在末块 0、其 CRLF、每个尾字段和最后空行中间的情况。
+    for end in range(len(wire)):
+        chunked(connection, wire[:end])
+        assert main(["--live", "fdic"]) == 1
+        logged = capsys.readouterr()
+        assert not logged.out and logged.err == "transport_error\n"
+    chunked(connection, wire)
+    assert main(["--live", "fdic"]) == 0
+    logged = capsys.readouterr()
+    assert (
+        json.loads(logged.out)["rows"] == 1
+        and "private-marker" not in logged.out
+        and not logged.err
+    )
+
+
+@pytest.mark.parametrize(
+    ("wire", "category"),
+    [
+        (b"-1\r\n", "transport_error"),
+        (b"1\r\nx!!0\r\n\r\n", "transport_error"),
+        (b"0\r\ninvalid\r\n\r\n", "transport_error"),
+        (b"0\n\n", "transport_error"),
+        (b"20001\r\n", "response_too_large"),
+        (b"0\r\nX-Test: " + b"y" * probe.MAX_BYTES + b"\r\n\r\n", "response_too_large"),
+    ],
+    ids=["negative", "separator", "invalid-trailer", "bare-lf", "large-body", "large-trailer"],
+)
+def test_malformed_or_oversized_chunked(connection, capsys, wire, category):
+    chunked(connection, wire)
+    assert main(["--live", "fdic"]) == 1
+    logged = capsys.readouterr()
+    assert not logged.out and logged.err == category + "\n"

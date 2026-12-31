@@ -5,6 +5,7 @@ from contextlib import closing
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from http.client import HTTPException, HTTPSConnection
+from typing import BinaryIO
 from zoneinfo import ZoneInfo
 
 from .common import SourceError, decode_object
@@ -24,6 +25,42 @@ FDIC_PATH = (
 )
 
 
+def _read_chunked(stream: BinaryIO) -> bytes:
+    # HTTPResponse.read() 允许尾字段以 EOF 结束。这里按 RFC 9112 §7.1 要求完整的末尾空行。
+    body = bytearray()
+    remaining = MAX_BYTES
+
+    def line() -> bytes:
+        nonlocal remaining
+        raw = stream.readline(remaining + 1)
+        remaining -= len(raw)
+        if remaining < 0:
+            raise SourceError("response_too_large")
+        if not raw.endswith(b"\r\n"):
+            raise SourceError("transport_error")
+        return raw[:-2]
+
+    while True:
+        # 允许块扩展，不将扩展或尾字段带入正文。
+        header = line()
+        if not re.fullmatch(rb"[0-9A-Fa-f]+(?:[ \t]*;[^\r\n]+)?", header):
+            raise SourceError("transport_error")
+        size = int(header.partition(b";")[0], 16)
+        if size == 0:
+            break
+        if size > MAX_BYTES - len(body):
+            raise SourceError("response_too_large")
+        data = stream.read(size)
+        if len(data) != size or stream.read(2) != b"\r\n":
+            raise SourceError("transport_error")
+        body.extend(data)
+
+    while trailer := line():
+        if not re.fullmatch(rb"[!#$%&'*+.^_\x60|~0-9A-Za-z-]+:[\t\x20-\x7e\x80-\xff]*", trailer):
+            raise SourceError("transport_error")
+    return bytes(body)
+
+
 def _fetch(host: str, path: str, connection: type[HTTPSConnection]) -> bytes:
     # 单次 HTTPS GET，不跟随重定向或重试。先判断状态，再限量读取响应。
     with closing(connection(host, timeout=10)) as client:
@@ -35,6 +72,8 @@ def _fetch(host: str, path: str, connection: type[HTTPSConnection]) -> bytes:
                 raise SourceError("rate_limited")
             if response.status != 200:
                 raise SourceError("http_error")
+            if response.chunked is True:
+                return _read_chunked(response.fp)
             # 限量 read 遇到提前断开可能只返回已读字节。读取前保存定长响应的预期长度。
             expected = response.length
             if expected is not None and expected > MAX_BYTES:

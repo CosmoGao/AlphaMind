@@ -46,6 +46,7 @@ def _offline(args: list[str]) -> None:
             market=options.market,
             kind=options.kind,
             evidence_id="manual-check",
+            data_class="pending_authorization" if options.authorized_source else "synthetic",
             can_validate=True,
         )
         print(json.dumps(check_file(options.file, grant, cutoff)))
@@ -64,6 +65,7 @@ def main(args: list[str]) -> int:
                 json.dumps(
                     {
                         "mode": "probe",
+                        "data_class": "probe_only",
                         "retain": False,
                         "market": "US",
                         "kind": "fact" if args[1] == "fdic" else "daily",
