@@ -1,6 +1,7 @@
 import json
 from datetime import UTC, date, datetime, timedelta
-from http.client import IncompleteRead
+from http.client import HTTPResponse, IncompleteRead
+from io import BytesIO
 from unittest.mock import MagicMock
 
 import pytest
@@ -30,6 +31,7 @@ def connection(monkeypatch):
 def response(connection):
     result = connection.return_value.getresponse.return_value.__enter__.return_value
     result.status = 200
+    result.length = None
     result.read.return_value = json.dumps(sample()).encode()
     return result
 
@@ -72,6 +74,64 @@ def assert_failure(capsys, category):
     captured = capsys.readouterr()
     assert not captured.out
     assert captured.err.strip() == category
+
+
+def set_http_response(connection, header, body):
+    # 用标准库解析合成报文并实际读取到 EOF，不预设 read 的返回值或异常。
+    sock = MagicMock()
+    sock.makefile.return_value = BytesIO(b"HTTP/1.1 200 OK\r\n" + header + b"\r\n\r\n" + body)
+    response = HTTPResponse(sock)
+    response.begin()
+    connection.return_value.getresponse.return_value = response
+
+
+@pytest.mark.parametrize("mode", ["fixed", "close", "chunked", "at_limit"])
+def test_complete_http_response(connection, capsys, mode):
+    body = json.dumps(sample()).encode()
+    if mode == "chunked":
+        header = b"Transfer-Encoding: chunked"
+        body = b"%x\r\n" % len(body) + body + b"\r\n0\r\n\r\n"
+    elif mode == "close":
+        header = b"Connection: close"
+    else:
+        if mode == "at_limit":
+            body = body.ljust(probe.MAX_BYTES)
+        header = b"Content-Length: %d" % len(body)
+    set_http_response(connection, header, body)
+    assert probe.main(["--live"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["rows"] == 2
+    assert "synthetic-marker" not in captured.out
+    assert not captured.err
+    connection.return_value.request.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("mode", "category"),
+    [
+        ("short_one", "transport_error"),
+        ("short_oversize", "response_too_large"),
+        ("missing_last_chunk", "transport_error"),
+    ],
+)
+def test_incomplete_http_response_rejects_valid_json(connection, capsys, mode, category):
+    body = json.dumps(sample()).encode()
+    if mode == "missing_last_chunk":
+        header = b"Transfer-Encoding: chunked"
+        body = b"%x\r\n" % len(body) + body + b"\r\n"
+    else:
+        size = len(body) + 1 if mode == "short_one" else probe.MAX_BYTES + 1
+        header = b"Content-Length: %d" % size
+    set_http_response(connection, header, body)
+    assert_failure(capsys, category)
+    connection.return_value.request.assert_called_once()
+    connection.return_value.close.assert_called_once()
+
+
+def test_excessive_content_length_stops_before_read(response, capsys):
+    response.length = probe.MAX_BYTES + 1
+    assert_failure(capsys, "response_too_large")
+    response.read.assert_not_called()
 
 
 @pytest.mark.parametrize(

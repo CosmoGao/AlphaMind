@@ -31,9 +31,15 @@ def fetch_demo() -> bytes:
                 raise ProbeError("rate_limited")
             if response.status != 200:
                 raise ProbeError("http_error")
+            # 限量 read 遇到提前断开可能只返回已读字节。读取前保存定长响应的预期长度。
+            expected = response.length
+            if expected is not None and expected > MAX_BYTES:
+                raise ProbeError("response_too_large")
             body = response.read(MAX_BYTES + 1)
             if len(body) > MAX_BYTES:
                 raise ProbeError("response_too_large")
+            if expected is not None and len(body) != expected:
+                raise ProbeError("transport_error")
             return body
 
 
