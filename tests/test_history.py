@@ -381,7 +381,7 @@ def test_immutable_and_migration(db):
             suffix = " SET id=id" if prefix == "UPDATE" else ""
             with pytest.raises(DBAPIError), db.begin_nested():
                 db.execute(text(f"{prefix} {table}{suffix}"))
-    with pytest.raises(RuntimeError, match="拒绝有损降级"):
+    with pytest.raises(RuntimeError, match="拒绝有损降级"), db.connection().begin_nested():
         command.downgrade(cfg, "0002")
     command.check(cfg)
 

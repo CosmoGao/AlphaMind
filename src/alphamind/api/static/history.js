@@ -103,7 +103,9 @@ async function run(message, action) {
   if (busy) return;
   busy = true;
   const read = mode();
-  const controls = document.querySelectorAll("fieldset, #login button, #freeze, #demo button");
+  const controls = document.querySelectorAll(
+    "#workspace fieldset, #login button, #freeze, #demo button",
+  );
   for (const control of controls) control.disabled = true;
   for (const field of document.querySelectorAll("[aria-invalid]"))
     field.removeAttribute("aria-invalid");
@@ -420,6 +422,7 @@ $("#diagnose").onclick = async () => {
 };
 function render(data) {
   current = data;
+  setupResearch(data);
   results.hidden = $("#scope").hidden = false;
   $("#scope").textContent =
     data.data_class === "synthetic" ? "合成演示 · 非真实覆盖" : "授权实源 · 限本地研究";

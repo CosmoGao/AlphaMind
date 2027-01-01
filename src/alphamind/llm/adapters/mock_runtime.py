@@ -18,4 +18,6 @@ class MockRuntime:
         sleep(self.simulation.delay_ms / 1000)
         if self.simulation.fault:
             raise GatewayError(self.simulation.fault)
+        if evidence.startswith("研究卡选读。"):
+            return evidence.splitlines()[2].split()[0]
         return f"合成研究摘要/{task}/{model_id}"

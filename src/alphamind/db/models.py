@@ -359,3 +359,54 @@ class HistorySnapshot(Base):
     snapshot_id: Mapped[int] = mapped_column(sa.ForeignKey("decision_snapshots.id"), unique=True)
     trade_date: Mapped[date]
     record_ids: Mapped[list[int]] = mapped_column(JSONB)
+
+
+class ResearchCard(Base):
+    """三张卡共用一个不可变版本。主体采用历史库的外部标识。"""
+
+    __tablename__ = "research_cards"
+    __table_args__ = (
+        sa.UniqueConstraint("data_class", "market", "security_id", "version"),
+        sa.CheckConstraint(MARKETS),
+        sa.CheckConstraint("data_class IN ('synthetic','verified_real')"),
+        sa.CheckConstraint(
+            "(version = 1 AND supersedes_id IS NULL) OR (version > 1 AND supersedes_id IS NOT NULL)"
+        ),
+        sa.CheckConstraint("jsonb_typeof(document) = 'object'"),
+    )
+    snapshot_id: Mapped[int] = mapped_column(
+        sa.ForeignKey("history_snapshots.snapshot_id"), index=True
+    )
+    data_class: Mapped[str]
+    market: Mapped[str]
+    security_id: Mapped[str]
+    issuer_id: Mapped[str]
+    version: Mapped[int]
+    supersedes_id: Mapped[int | None] = mapped_column(
+        sa.ForeignKey("research_cards.id"), unique=True
+    )
+    research_version: Mapped[str]
+    result_digest: Mapped[Digest]
+    document: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    created_at: Mapped[Created]
+
+
+class ResearchExplanation(Base):
+    """解释在数值提交后独立追加。调用失败也保留审计链接。"""
+
+    __tablename__ = "research_explanations"
+    __table_args__ = (
+        sa.UniqueConstraint("card_id", "section", "attempt"),
+        sa.CheckConstraint("section IN ('industry','fundamentals','stock')"),
+        sa.CheckConstraint("attempt > 0"),
+    )
+    card_id: Mapped[int] = mapped_column(sa.ForeignKey("research_cards.id"))
+    section: Mapped[str]
+    attempt: Mapped[int]
+    invocation_id: Mapped[int | None] = mapped_column(
+        sa.ForeignKey("model_invocation_logs.id"), unique=True
+    )
+    status: Mapped[str]
+    explanation: Mapped[str | None]
+    metric_code: Mapped[str | None]
+    generated_at: Mapped[datetime]

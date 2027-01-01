@@ -14,8 +14,8 @@ def test_probes(client):
     assert client.get("/readyz").json() == {
         "ready": True,
         "reason": "ok",
-        "actual": ["0003"],
-        "expected": "0003",
+        "actual": ["0004"],
+        "expected": "0004",
     }
     assert client.get("/").json()["synthetic_only"]
     assert client.get("/docs").is_success

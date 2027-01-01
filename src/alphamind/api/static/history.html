@@ -9,7 +9,9 @@
     <link rel="stylesheet" href="./app.css" />
     <link rel="stylesheet" href="./history.css" />
     <script src="./controls.js" defer></script>
+    <link rel="stylesheet" href="./research.css" />
     <script src="./history.js" defer></script>
+    <script src="./research.js" defer></script>
   </head>
   <body>
     <header>
@@ -92,6 +94,7 @@
               <button id="freeze">冻结全市场快照</button>
             </div>
             <p id="caption"></p>
+            <p id="card-hint">冻结全市场快照后，可生成行业、基本面和个股研究卡。</p>
             <dl id="stats"></dl>
             <p id="gaps"></p>
             <details id="audit">
@@ -101,6 +104,30 @@
               <div></div>
             </details>
           </div>
+          <section id="research" class="panel" aria-labelledby="research-title" hidden>
+            <div class="line">
+              <h2 id="research-title">研究卡</h2>
+              <span id="card-source" class="badge"></span>
+            </div>
+            <fieldset id="subject">
+              <label>快照内证券<select id="security"></select></label>
+              <button id="generate" class="primary">生成三张研究卡</button>
+            </fieldset>
+            <p id="card-notice" tabindex="-1" role="status"></p>
+            <fieldset id="versions" hidden>
+              <label>回读版本<select id="version"></select></label>
+              <label>对照版本<select id="compare"></select></label>
+            </fieldset>
+            <div id="report" hidden>
+              <div id="contexts"></div>
+              <div class="buttons" id="sections" role="group" aria-label="研究卡类别">
+                <button data-section="industry" aria-pressed="true">行业</button>
+                <button data-section="fundamentals" aria-pressed="false">基本面</button>
+                <button data-section="stock" aria-pressed="false">个股</button>
+              </div>
+              <div id="analysis"></div>
+            </div>
+          </section>
           <div id="universe" class="panel">
             <div class="line">
               <h2>证券明细</h2>
