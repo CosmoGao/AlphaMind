@@ -301,6 +301,8 @@ class Tape:
     @cached_property
     def weeks(self) -> list[int]:
         result: list[int] = []
+        # M1 的实际日历按生效日截断。计划单独选版，不能延长交易或评分窗口。
+        plans = index(self.data.calendar_plans, lambda r: r.day)
         for i, day in enumerate(self.days):
             # 周末判断只看当天截止时的计划。后来的复市或休市只影响实际成交日。
             if result and self.days[result[-1]].isocalendar()[:2] == day.isocalendar()[:2]:
@@ -308,7 +310,11 @@ class Tape:
             cutoff = self.cutoffs[day]
             for offset in range(1, 5 - day.weekday()):
                 later = day + timedelta(days=offset)
-                planned = self.latest(self.calendar.get(later, []), cutoff)
+                if self.data.snapshots:
+                    visible = (p for p in plans.get(later, []) if p.frozen_at <= cutoff)
+                    planned: Session | None = self.latest(visible, cutoff)
+                else:
+                    planned = self.latest(self.calendar.get(later, []), cutoff)
                 if not planned or planned.session != "closed":
                     break
             else:

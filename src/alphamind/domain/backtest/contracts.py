@@ -48,6 +48,18 @@ class Session(Version):
         return self.instant(market) + timedelta(hours=2)
 
 
+@dataclass(frozen=True, kw_only=True)
+class PlannedSession(Session):
+    """冻结时可见的后续日历证据，仅用于判断当周最后交易日。"""
+
+    frozen_at: datetime
+    snapshot_ref: str
+    batch_ref: str
+    record_id: int
+    record_hash: str
+    collected_at: datetime
+
+
 @dataclass(frozen=True)
 class Listing(Version):
     security_id: str
@@ -164,3 +176,4 @@ class Inputs:
     eligible_for_real_experiment: bool = False
     blocking_reasons: tuple[str, ...] = ("no_verified_real_batches",)
     industry_gaps: tuple[tuple[date, str], ...] = ()
+    calendar_plans: tuple[PlannedSession, ...] = ()

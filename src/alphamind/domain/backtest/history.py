@@ -6,9 +6,22 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+from alphamind.domain.history.contracts import Calendar
 from alphamind.sources.contracts import CURRENCIES, instant
 
-from .contracts import ZERO, Action, Bar, Fact, Fee, Industry, Inputs, Listing, Session, Version
+from .contracts import (
+    ZERO,
+    Action,
+    Bar,
+    Fact,
+    Fee,
+    Industry,
+    Inputs,
+    Listing,
+    PlannedSession,
+    Session,
+    Version,
+)
 
 type Row = Mapping[str, Any]
 
@@ -159,10 +172,53 @@ def _rows(view: Row) -> Iterable[Row]:
             yield item["industry"]
 
 
+def _batch_ref(row: Row) -> str:
+    return f"{row['source_key']}:{row['batch_id']}:{row['grant_id']}"
+
+
+def _week_plans(
+    rows: Iterable[Row], view: Row, ref: str, day: date, cutoff: datetime
+) -> Iterable[PlannedSession]:
+    """只读与该快照一起留取的计划。以后交易日的快照不能替代这份证据。"""
+    friday = day + timedelta(days=4 - day.weekday())
+    for row in rows:
+        if row["kind"] != "calendar" or row["market"] != view["market"]:
+            raise ValueError("calendar_plan_mismatch")
+        if not day < date.fromisoformat(row["effective_date"]) <= friday:
+            continue
+        plan = Calendar.model_validate({k: row[k] for k in Calendar.model_fields if k in row})
+        if max(plan.published_at, plan.available_at, plan.collected_at) > cutoff:
+            raise ValueError("calendar_plan_lookahead")
+        if (
+            plan.record_hash != row.get("record_hash")
+            or not row.get("grant_id")
+            or not row.get("batch_id")
+            or not row.get("id")
+            or (view["data_class"] == "synthetic" and plan.source_key != "synthetic")
+        ):
+            raise ValueError("calendar_plan_mismatch")
+        yield PlannedSession(
+            plan.effective_date,
+            plan.session,
+            getattr(plan, "settlement_days", None),
+            frozen_at=cutoff,
+            snapshot_ref=ref,
+            batch_ref=_batch_ref(row),
+            record_id=row["id"],
+            record_hash=plan.record_hash,
+            collected_at=plan.collected_at,
+            **_version(row),
+        )
+
+
 def from_history(
-    snapshots: Iterable[Row], fees: Iterable[Row], *, audit: Row | None = None
+    snapshots: Iterable[Row],
+    fees: Iterable[Row],
+    *,
+    audit: Row | None = None,
+    calendar_plans: Mapping[str, Iterable[Row]] | None = None,
 ) -> Inputs:
-    """按交易日升序传入 read_snapshot 返回值。实源须由调用方传入同批覆盖审计。"""
+    """按交易日升序传入快照，以 snapshot_digest 关联同期冻结的日历。实源另需同批审计。"""
     seen: set[str] = set()
     refs = []
     batches: set[str] = set()
@@ -173,6 +229,8 @@ def from_history(
     last_day = date.min
     days = set()
     gaps: list[tuple[date, str]] = []
+    pending = dict(calendar_plans or {})
+    plans: dict[tuple[date, int], PlannedSession] = {}
     for view in snapshots:
         market = market or view["market"]
         dataset = dataset or view["data_class"]
@@ -210,9 +268,18 @@ def from_history(
         )
         days.add(day)
         refs.append(f"{view.get('id', '')}:{view['snapshot_digest']}")
-        batches.update(
-            f"{b['source_key']}:{b['batch_id']}:{b['grant_id']}" for b in view["batches"]
-        )
+        batches.update(_batch_ref(b) for b in view["batches"])
+        frozen = pending.pop(view["snapshot_digest"], ())
+        for plan in _week_plans(frozen, view, refs[-1], day, cutoff):
+            # 同一版本多次留取，只保留首次可见的冻结依据。
+            first = plans.setdefault((plan.day, plan.revision_no), plan)
+            if (
+                first.record_hash != plan.record_hash
+                or first.batch_ref != plan.batch_ref
+                or first.record_id != plan.record_id
+                or first.collected_at != plan.collected_at
+            ):
+                raise ValueError("version_conflict")
         for row in _rows(view):
             if row["record_hash"] in seen:
                 continue
@@ -232,19 +299,26 @@ def from_history(
                     else max(available, last_day)
                 )
             if converted := _convert(row, view["currency"], v):
+                if isinstance(converted, Session):
+                    known = plans.get((converted.day, converted.revision_no))
+                    if known and known.record_hash != row["record_hash"]:
+                        raise ValueError("version_conflict")
                 records.append(converted)
         last_day = day
         previous = cutoff
     if not market or dataset not in ("verified_real", "synthetic"):
         raise ValueError("missing_snapshot")
+    if pending:
+        raise ValueError("calendar_plan_mismatch")
     calendar = tuple(r for r in records if isinstance(r, Session))
+    plan_batches = {plan.batch_ref for plan in plans.values()}
     if dataset == "verified_real":
         if (
             not audit
             or audit.get("eligible_for_real_experiment") is not True
             or audit.get("blocking_reasons") != []
             or not batches
-            or not all(b.startswith("local-") for b in batches)
+            or not all(b.startswith("local-") for b in batches | plan_batches)
             or audit.get("data_class", "verified_real") != "verified_real"
             or audit.get("market", market) != market
         ):
@@ -260,10 +334,11 @@ def from_history(
         tuple(r for r in records if isinstance(r, Fact)),
         tuple(r for r in records if isinstance(r, Action)),
         tuple(fee_v1(r) for r in fees),
-        tuple(sorted(batches)),
+        tuple(sorted(batches | plan_batches)),
         tuple(refs),
         dataset,
         dataset == "verified_real",
         () if dataset == "verified_real" else ("no_verified_real_batches",),
         industry_gaps=tuple(gaps),
+        calendar_plans=tuple(plans[key] for key in sorted(plans)),
     )

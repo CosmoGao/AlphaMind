@@ -186,6 +186,8 @@ def _run(tape: Tape) -> dict[str, Any]:
         "data_class": data.data_class,
         "calendar_digest": digest(data.calendar),
         "calendar_versions": sorted({r.source_version for r in data.calendar}),
+        "calendar_plans": data.calendar_plans,
+        "calendar_plans_digest": digest(data.calendar_plans),
         "fee_digest": digest(data.fees),
         "fees": data.fees,
         "industry_digest": digest(data.industries),

@@ -6,10 +6,11 @@ from datetime import date
 import pytest
 
 from alphamind.domain.backtest import from_history, run
+from alphamind.domain.backtest.engine import digest
 from alphamind.domain.backtest.history import fee_v1
 from alphamind.domain.backtest.tape import Tape
 from alphamind.domain.history import demo, query, store
-from alphamind.domain.history.contracts import Calendar
+from alphamind.domain.history.contracts import Calendar, Listing
 
 
 def fee(side):
@@ -49,11 +50,11 @@ def views(db):
     return [freeze_day(db, day) for day in demo.DAYS]
 
 
-def replay(views):
+def replay(views, plans=None):
     for view in views:
         for session in view["sessions"]:
             session["settlement_days"] = 2
-    return Tape(from_history(views, [fee("buy"), fee("sell")]))
+    return Tape(from_history(views, [fee("buy"), fee("sell")], calendar_plans=plans))
 
 
 def test_snapshot_reads(db, views):
@@ -219,6 +220,119 @@ def test_missing_friday_plan_cannot_create_a_thursday_decision(views, backfill):
     else:
         monday["sessions"].remove(friday)
     assert replay(views[:2]).weeks == replay([*views[:2], monday]).weeks == []
+
+
+def save_events(db, kind, model, rows):
+    events = [
+        model.model_validate(dict(r, market="US", kind=kind, source_key="synthetic")) for r in rows
+    ]
+    grant = demo._access("US", kind)
+    store.append_batch(db, grant, "synthetic", "standard", events)
+    store.validate_market(db, "synthetic", "US")
+
+
+@pytest.mark.parametrize("case", ["regular", "known", "late", "reopened"])
+def test_week_end_uses_only_the_plan_saved_at_freeze(db, case):
+    wed, thu, fri, mon = demo.DAYS
+    source = demo.references("US")
+    calendar = source["calendar"][:4]
+    friday = calendar[2]
+    if case != "regular":
+        friday["session"] = "closed"
+    if case == "late":
+        calendar.remove(friday)
+    save_events(db, "calendar", Calendar, calendar)
+    save_events(db, "listing", Listing, source["listing"][:1])
+    views = [freeze_day(db, wed), freeze_day(db, thu)]
+    ref = views[-1]["snapshot_digest"]
+    rows = store.records(
+        db, "synthetic", "US", cutoff=query.parse_cutoff("US", thu + "T18:00"), kind="calendar"
+    )
+    plans = {ref: rows}
+    assert all(r["effective_date"] <= thu for r in views[-1]["sessions"])
+    initial = replay(views, plans)
+    assert initial.days == [date.fromisoformat(d) for d in (wed, thu)]
+    expected = [thu] if case in ("known", "reopened") else []
+    report = run(initial.data)
+    assert [d["day"] for d in report["decisions"]] == expected
+    assert report["calendar_plans_digest"] == digest(report["calendar_plans"])
+    if case == "late":
+        assert not report["calendar_plans"]
+        save_events(db, "calendar", Calendar, [dict(friday, collected_at=mon + "T12:00:00Z")])
+    else:
+        (evidence,) = report["calendar_plans"]
+        original = next(r for r in rows if r["effective_date"] == fri)
+        assert evidence["record_hash"] == original["record_hash"]
+        assert evidence["snapshot_ref"] == report["snapshots"][-1]
+        assert evidence["batch_ref"] in report["batches"]
+        assert evidence["frozen_at"] == "2024-03-14T22:00:00+00:00"
+    if case == "reopened":
+        revision = dict(
+            friday,
+            session="regular",
+            revision_no=2,
+            supersedes="v1",
+            source_version="v2",
+            published_at=fri + "T12:00:00Z",
+            available_at=fri + "T12:05:00Z",
+            collected_at=fri + "T12:10:00Z",
+        )
+        save_events(db, "calendar", Calendar, [revision])
+        # 复市公告入库后按原记录 ID 回读，周四的完整报告应逐字段一致。
+        ids = [p["record_id"] for p in report["calendar_plans"]]
+        saved = store.records(db, "synthetic", "US", ids=ids)
+        assert run(replay(views, {ref: saved}).data) == report
+    if case in ("regular", "reopened"):
+        views.append(freeze_day(db, fri))
+    views.append(freeze_day(db, mon))
+    extended = run(replay(views, plans).data)
+    assert extended["calendar_plans"] == report["calendar_plans"]
+    assert [d["day"] for d in extended["decisions"]] == ([fri] if case == "regular" else expected)
+
+
+def test_frozen_plan_rejects_wrong_snapshot_late_or_inconsistent_evidence(db, views):
+    rows = store.records(db, "synthetic", "US", kind="calendar")
+    friday = next(r for r in rows if r["effective_date"] == demo.DAYS[2])
+    thursday = views[1]["snapshot_digest"]
+    with pytest.raises(ValueError, match="calendar_plan_mismatch"):
+        replay(views[:1], {thursday: rows})
+    for field in ("collected_at", "available_at"):
+        late = {**friday, field: "2024-03-14T22:00:00.000001Z"}
+        with pytest.raises(ValueError, match="calendar_plan_lookahead"):
+            replay(views, {thursday: [late]})
+    for fields in ({"session": "closed"}, {"market": "HK"}, {"grant_id": ""}):
+        with pytest.raises(ValueError, match="calendar_plan_mismatch"):
+            replay(views, {thursday: [{**friday, **fields}]})
+    with pytest.raises(ValueError, match="version_conflict"):
+        replay(views, {thursday: [friday, dict(friday, batch_id=friday["batch_id"] + 1)]})
+
+
+def test_plan_revisions_follow_their_own_freeze_times(db):
+    source = demo.references("US")
+    save_events(db, "calendar", Calendar, source["calendar"][:4])
+    save_events(db, "listing", Listing, source["listing"][:1])
+    views = [freeze_day(db, day) for day in demo.DAYS[:2]]
+    rows = store.records(db, "synthetic", "US", kind="calendar")
+    wed, thu = (v["snapshot_digest"] for v in views)
+    # 周三和周四都留取了周五常规交易计划。重复留取不改变首次证据。
+    first = replay(views, {wed: rows})
+    repeated = replay(views, {wed: reversed(rows), thu: rows})
+    assert first.data == repeated.data
+    assert first.weeks == []
+    closed = dict(
+        source["calendar"][2],
+        session="closed",
+        revision_no=2,
+        source_version="v2",
+        supersedes="v1",
+    )
+    # 周四首次看到休市更正，源端时间早于周三。不回填周三。
+    save_events(db, "calendar", Calendar, [closed])
+    amended = store.records(db, "synthetic", "US", kind="calendar")
+    updated = replay(views, {wed: rows, thu: amended})
+    assert updated.weeks == [1]
+    assert updated.data.calendar_plans[-1].frozen_at == updated.frame(1).cutoff
+    assert run(first.data)["experiment_id"] != run(updated.data)["experiment_id"]
 
 
 @pytest.mark.parametrize("available", [None, "13:30", "13:31"])

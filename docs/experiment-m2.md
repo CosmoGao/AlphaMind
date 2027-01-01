@@ -42,15 +42,35 @@ from alphamind.domain.backtest import from_history, run
 from alphamind.domain.history.query import read_snapshot
 
 
-def replay(db, snapshot_ids, fee_rows, coverage_audit):
+def replay(db, snapshot_ids, fee_rows, coverage_audit, saved_plans):
     views = ({"id": i, **read_snapshot(db, i)} for i in snapshot_ids)
-    data = from_history(views, fee_rows, audit=coverage_audit)
+    data = from_history(views, fee_rows, audit=coverage_audit, calendar_plans=saved_plans)
     return run(data)
 ```
 
 按交易日依次传入同市场、同分级、每个交易日当地收盘后两小时冻结的快照。逐日核对 `calendar` 和 `sessions` 中的当日记录，再按市场、日期和常规或早收日历复核 UTC 截止点。两者冲突、提前或延后冻结均报 `snapshot_cutoff_mismatch`。
 
 合并快照时，首次出现的版本只能在上一快照截止点之后使用，即使源端标注了更早的可用时间。这也适用于日历。周一补录的周五早收修订保留在版本链中，周五仍按原开盘时可见的计划回放，保留原截止点和当时可见的日线。周四提前决策需要当时可见的周五休市依据。缺少计划或事后补录休市都不能倒推周四调仓。
+
+M1 的 `sessions` 只包含截至当日已生效的日历。为判断提前结束的交易周，调用方在冻结快照的同一事务中，另存当时已经公布、可用且已采集的本周后续计划，按 `snapshot_digest` 关联。下面用合成库演示留取一日的计划。
+
+```python
+from datetime import timedelta
+from alphamind.domain.history import query, store
+
+
+def capture(db, day, cutoff):
+    key = query.freeze(db, "synthetic", "US", day, cutoff)
+    view = query.read_snapshot(db, key)
+    friday = day + timedelta(days=4 - day.weekday())
+    calendar = store.records(db, "synthetic", "US", kind="calendar", cutoff=cutoff)
+    rows = [r for r in calendar if day.isoformat() < r["effective_date"] <= friday.isoformat()]
+    return key, {view["snapshot_digest"]: rows}
+```
+
+回放时将各日留存的映射合并传给 `calendar_plans`。也可按冻结时保存的记录 ID 清单回读，核对原摘要。禁止用后来的库存按旧截止点重新查询，源端时间无法证明当时已入库。缺少留存材料时省略该参数，无法确认提前休市的周不倒推决策。没有获准的实源材料时仍只做合成验证。
+
+计划仅供周末判断，不增加交易日、交收日或评分天数。每个版本从首次留取的截止点开始可用，同一天取已冻结的最高可见修订。计划与快照不匹配、记录摘要不符、同版冲突，或发布、可用、采集任一时刻晚于冻结点，均拒绝回放。报告的 `calendar_plans` 保留快照与批次引用、记录 ID 和摘要、版次及各个时刻。`calendar_plans_digest` 和输入摘要共同绑定复现依据。独立合成生成器直接提供带版次和双时间的日历，无需额外留取计划。
 
 行业缺口从确认它的快照截止点起生效，四组共同排除该证券。此后每次开盘和收盘分别检查当时最近的缺口，只有新证据生效且可见后才能恢复行业，代码可以与原来相同。开盘后才可见的分类不影响当日开盘限额和归因。
 
