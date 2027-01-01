@@ -467,3 +467,20 @@ header a:hover {
     display: none;
   }
 }
+@media (max-width: 520px) {
+  header:has(a + a) strong {
+    display: none;
+  }
+  header:has(a + a) .bar {
+    flex: 0;
+  }
+  header:has(a + a) {
+    justify-content: space-between;
+    padding-inline: 6px;
+    gap: 2px;
+  }
+  header:has(a + a) :is(a, button) {
+    padding-inline: 3px;
+    font-size: var(--font-size-body);
+  }
+}

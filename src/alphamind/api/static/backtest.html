@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>回测对照 · AlphaMind 智策</title>
+    <script src="./theme.js"></script>
+    <link rel="stylesheet" href="./tokens.css" />
+    <link rel="stylesheet" href="./app.css" />
+    <link rel="stylesheet" href="./backtest.css" />
+    <script src="./controls.js" defer></script>
+    <script src="./backtest.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <strong>AlphaMind <span>智策</span></strong>
+      <span class="bar"></span>
+      <a href="./">模型管理</a>
+      <a href="./history.html">数据中心</a>
+      <button id="theme">切换主题</button>
+      <button id="exit" hidden>退出</button>
+    </header>
+    <nav aria-label="回测对照" hidden>
+      <h2>回测对照</h2>
+      <a href="#directory" aria-current="location">实验目录</a>
+      <a href="#charts">净值与回撤</a>
+      <a href="#compare">四组对照</a>
+      <a href="#attribution">归因核对</a>
+      <a href="#book">逐日持仓</a>
+      <a href="#orders">委托与拒单</a>
+      <a href="#decisions">决策与评分</a>
+      <a href="#evidence">复现证据</a>
+    </nav>
+    <main>
+      <div class="wrap">
+        <div class="line">
+          <h1 tabindex="-1">回测对照</h1>
+          <strong id="scope" class="badge caution">仅合成验证，非真实历史业绩</strong>
+        </div>
+        <form id="login" class="panel">
+          <h2>管理员验证</h2>
+          <p>输入本机管理员令牌查看四组实验。令牌只在本页有效，退出或刷新后清空。</p>
+          <label>管理员令牌<input type="password" name="auth" required autocomplete="off" /></label>
+          <button class="primary">进入回测对照</button>
+        </form>
+        <div id="workspace" hidden>
+          <section class="panel" id="directory">
+            <div class="filters">
+              <label
+                >数据范围<select id="dataset">
+                  <option value="synthetic">合成演示</option>
+                  <option value="verified_real">授权实源</option>
+                </select></label
+              >
+              <label class="grow">实验目录<select id="experiment"></select></label>
+              <div id="generate" class="buttons">
+                <button id="demo" class="primary">运行全窗合成</button>
+                <button id="invalid">模拟缺清算</button>
+              </div>
+            </div>
+            <div id="catalogPage" class="buttons"></div>
+            <p id="empty"></p>
+          </section>
+        </div>
+        <p role="status" id="notice"></p>
+        <button id="retry" hidden>重新加载</button>
+        <div id="report" hidden>
+          <div id="warning" class="panel" hidden></div>
+          <section class="panel" id="charts">
+            <div class="line">
+              <h2>净值与回撤</h2>
+              <label class="inline"
+                >成本档位<select id="cost">
+                  <option value="1">1x 基准成本</option>
+                  <option value="2">2x 压力成本</option>
+                </select></label
+              >
+            </div>
+            <p id="sample"></p>
+            <div class="buttons" id="legend"></div>
+            <div id="plots"></div>
+            <div class="filters">
+              <label>交易日<input id="day" type="date" /></label>
+              <div class="buttons">
+                <button id="prev">上一日</button><button id="next">下一日</button>
+              </div>
+            </div>
+            <div id="daily"></div>
+          </section>
+          <section class="panel" id="compare">
+            <div class="line">
+              <h2>四组对照</h2>
+              <span class="badge">样本外 · 2022–2024</span>
+            </div>
+            <p>各组与同档纯价格比较。回撤差为正表示回撤扩大。表格可横向滚动。</p>
+            <div id="metrics"></div>
+            <div id="verdict"></div>
+          </section>
+          <section class="panel" id="attribution">
+            <h2>Brinson 归因核对</h2>
+            <p>行业配置 + 选股（含交互）− 费用差 + 残差 = 费后超额。累计为全窗日度之和。</p>
+            <div id="totals"></div>
+            <div id="atDay"></div>
+          </section>
+          <section class="panel" id="book">
+            <div class="line">
+              <h2>逐日持仓</h2>
+              <label class="inline">策略组<select id="group"></select></label>
+            </div>
+            <p>持仓与委托共用组别和成本档位。<a href="#charts">切换日期与成本</a></p>
+            <div id="holdings"></div>
+          </section>
+          <section class="panel" id="orders">
+            <div class="line">
+              <h2>委托与拒单</h2>
+              <span class="badge" id="arm"></span>
+            </div>
+            <div class="filters">
+              <label
+                >成交状态<select id="status">
+                  <option value="">全部状态</option>
+                  <option value="filled">全部成交</option>
+                  <option value="unfilled">含未成交数量</option>
+                  <option value="partial">部分成交</option>
+                  <option value="rejected">拒单</option>
+                </select></label
+              >
+              <label
+                >未成交原因<select id="reason">
+                  <option value="">全部原因</option>
+                </select></label
+              >
+              <label>委托日（留空看全部）<input type="date" id="orderDay" /></label>
+              <button id="allDays">全部日期</button>
+            </div>
+            <div class="buttons" id="orderPage"></div>
+            <div id="fills"></div>
+          </section>
+          <section class="panel" id="decisions">
+            <h2>周决策与 40 日到期评分</h2>
+            <p>只对到期预测评分，重叠标签不当作独立样本。提前清算后持有现金至到期。</p>
+            <div id="counts" class="stats"></div>
+            <div class="filters">
+              <label>周决策日<select id="week"></select></label>
+              <div class="buttons" id="weekPage"></div>
+            </div>
+            <div id="detail"></div>
+          </section>
+          <section class="panel" id="evidence">
+            <div class="line">
+              <h2>复现证据</h2>
+              <a href="./history.html">前往数据中心</a>
+            </div>
+            <div id="manifest"></div>
+          </section>
+        </div>
+      </div>
+    </main>
+  </body>
+</html>

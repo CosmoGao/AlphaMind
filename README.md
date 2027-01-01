@@ -8,6 +8,8 @@
 
 [研究卡工作台](docs/research.md)从冻结快照生成行业、基本面和个股研究卡，可展开公式与证据、对照不同版本。模型选读默认关闭。
 
+[回测对照工作台](docs/backtest-workbench.md)提供四组双成本回测、净值和回撤、逐日持仓与委托、归因与决策证据。仅合成验证，非真实历史业绩。另见[单机部署与回退清单](docs/deployment-checklist.md)。
+
 ## 一次性验收
 
 需要 Git、Bash、Python 3.12+、Docker 和支持 `up --wait` 的 Compose v2 或更新版。在仓库根目录执行，无需准备配置。

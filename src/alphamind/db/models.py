@@ -410,3 +410,78 @@ class ResearchExplanation(Base):
     explanation: Mapped[str | None]
     metric_code: Mapped[str | None]
     generated_at: Mapped[datetime]
+
+
+class BacktestExperiment(Base):
+    __tablename__ = "backtest_experiments"
+    __table_args__ = (
+        sa.CheckConstraint(MARKETS),
+        sa.CheckConstraint("experiment_id ~ '^[0-9a-f]{64}$'"),
+        sa.CheckConstraint("data_class IN ('synthetic','verified_real')"),
+        sa.CheckConstraint("NOT eligible_for_real_experiment OR data_class = 'verified_real'"),
+        sa.CheckConstraint("data_class <> 'verified_real' OR eligible_for_real_experiment"),
+        sa.CheckConstraint("NOT model_enabled"),
+    )
+    experiment_id: Mapped[Digest] = mapped_column(unique=True)
+    data_class: Mapped[str]
+    market: Mapped[str]
+    config_hash: Mapped[Digest]
+    input_digest: Mapped[Digest]
+    result_digest: Mapped[Digest]
+    eligible_for_real_experiment: Mapped[bool]
+    is_valid: Mapped[bool]
+    model_enabled: Mapped[bool]
+    manifest_json: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    created_at: Mapped[Created]
+
+
+class BacktestArmRun(Base):
+    __tablename__ = "backtest_arm_runs"
+    __table_args__ = (
+        sa.UniqueConstraint("experiment_db_id", "strategy_arm", "cost_multiplier"),
+        sa.CheckConstraint("cost_multiplier IN (1,2)"),
+        sa.CheckConstraint(
+            "strategy_arm IN ('price_only','price_plus_fundamental','price_plus_industry','combined')"
+        ),
+    )
+    experiment_db_id: Mapped[int] = mapped_column(sa.ForeignKey("backtest_experiments.id"))
+    strategy_arm: Mapped[str]
+    cost_multiplier: Mapped[int]
+    input_digest: Mapped[Digest]
+    summary_json: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    weekly_json: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, deferred=True)
+
+
+class BacktestDay(Base):
+    __tablename__ = "backtest_days"
+    __table_args__ = (sa.UniqueConstraint("arm_id", "day"),)
+    arm_id: Mapped[int] = mapped_column(sa.ForeignKey("backtest_arm_runs.id"))
+    day: Mapped[date]
+    series_json: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    holdings_json: Mapped[dict[str, Any]] = mapped_column(JSONB)
+
+
+class BacktestOrder(Base):
+    __tablename__ = "backtest_orders"
+    __table_args__ = (
+        sa.UniqueConstraint("arm_id", "order_index"),
+        sa.Index("ix_backtest_orders_status", "arm_id", "status", "order_index"),
+        sa.CheckConstraint("status IN ('filled','partial','rejected')"),
+    )
+    arm_id: Mapped[int] = mapped_column(sa.ForeignKey("backtest_arm_runs.id"))
+    order_index: Mapped[int]
+    day: Mapped[date]
+    status: Mapped[str]
+    order_json: Mapped[dict[str, Any]] = mapped_column(JSONB)
+
+
+class BacktestDecision(Base):
+    __tablename__ = "backtest_decisions"
+    __table_args__ = (
+        sa.UniqueConstraint("experiment_db_id", "decision_index"),
+        sa.UniqueConstraint("experiment_db_id", "day"),
+    )
+    experiment_db_id: Mapped[int] = mapped_column(sa.ForeignKey("backtest_experiments.id"))
+    decision_index: Mapped[int]
+    day: Mapped[date]
+    decision_json: Mapped[dict[str, Any]] = mapped_column(JSONB)
