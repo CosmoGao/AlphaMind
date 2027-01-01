@@ -195,11 +195,15 @@ def _aggregate(rows: list[Row], dataset: Dataset, market: str, day: date, cutoff
     return result
 
 
+def validate_cutoff(market: Market, day: date, cutoff: datetime) -> None:
+    if cutoff.utcoffset() is None or day > cutoff.astimezone(ZoneInfo(ZONES[market])).date():
+        raise SnapshotConflict("invalid_cutoff", "截止时间须不早于市场当地交易日。")
+
+
 def _query(
     db: Session, dataset: Dataset, market: Market, day: date, cutoff: datetime
 ) -> tuple[Row, list[int]]:
-    if cutoff.utcoffset() is None or day > cutoff.astimezone(ZoneInfo(ZONES[market])).date():
-        raise SnapshotConflict("invalid_cutoff", "截止时间须带时区且不早于市场当地交易日。")
+    validate_cutoff(market, day, cutoff)
     rows = records(db, dataset, market, day=day, cutoff=cutoff)
     return _aggregate(rows, dataset, market, day, cutoff), [r["id"] for r in rows]
 

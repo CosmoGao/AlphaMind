@@ -10,7 +10,10 @@ from pydantic import Field, ValidationError
 
 from .common import SourceError, decode_object
 from .contracts import (
+    SEC_ACCESSION,
+    SEC_CIK,
     ZONES,
+    AcceptedHash,
     Batch,
     Daily,
     Fact,
@@ -95,9 +98,9 @@ def _us_fields(batch: _Envelope, fields: dict[str, object]) -> dict[str, object]
         or fields["unit"] != "USD"
         or fields["form"] not in ("10-K", "10-K/A", "10-Q", "10-Q/A")
         or not isinstance(fields["cik"], str)
-        or not re.fullmatch("[0-9]{10}", fields["cik"])
+        or not re.fullmatch(SEC_CIK, fields["cik"])
         or not isinstance(fields["accn"], str)
-        or not re.fullmatch("[0-9]{10}-[0-9]{2}-[0-9]{6}", fields["accn"])
+        or not re.fullmatch(SEC_ACCESSION, fields["accn"])
     ):
         raise SourceError("invalid_columns")
     return {
@@ -163,7 +166,10 @@ def _asia_fields(batch: _Envelope, fields: dict[str, object]) -> dict[str, objec
 
 
 def _normalize(
-    payload: dict[str, object], grant: Grant, half_days: frozenset[date] = frozenset()
+    payload: dict[str, object],
+    grant: Grant,
+    half_days: frozenset[date] = frozenset(),
+    accepted_hash: AcceptedHash | None = None,
 ) -> Batch:
     try:
         batch = _Envelope.model_validate(payload)
@@ -193,7 +199,7 @@ def _normalize(
             ):
                 raise SourceError("identity_conflict")
             rows.append(record)
-        validated = validate_records(batch, tuple(rows), half_days)
+        validated = validate_records(batch, tuple(rows), half_days, accepted_hash)
     except ValidationError:
         raise SourceError("invalid_columns") from None
     except OverflowError:
@@ -201,7 +207,9 @@ def _normalize(
     return Batch(grant, batch.timezone, batch.layout, validated)
 
 
-def _read(path: Path, grant: Grant, half_days: frozenset[date]) -> Batch:
+def _read(
+    path: Path, grant: Grant, half_days: frozenset[date], accepted_hash: AcceptedHash | None = None
+) -> Batch:
     synthetic = grant.source_key == "synthetic" and grant.data_class == "synthetic"
     local = grant.source_key.startswith("local-") and grant.data_class in (
         "verified_real",
@@ -209,7 +217,7 @@ def _read(path: Path, grant: Grant, half_days: frozenset[date]) -> Batch:
     )
     if not grant.can_validate or not (synthetic or local):
         raise SourceError("access_denied")
-    return _normalize(read_object(path), grant, half_days)
+    return _normalize(read_object(path), grant, half_days, accepted_hash)
 
 
 def read_object(path: Path) -> dict[str, object]:
@@ -238,7 +246,11 @@ def synthetic_batch(market: Market, kind: Kind) -> Batch:
 
 
 def read_for_storage(
-    path: Path, grant: Grant, *, half_days: frozenset[date] = frozenset()
+    path: Path,
+    grant: Grant,
+    *,
+    half_days: frozenset[date] = frozenset(),
+    accepted_hash: AcceptedHash | None = None,
 ) -> Batch:
     """仅返回获准留存的本地标准记录，不执行任何数据库写入。"""
     if (
@@ -247,7 +259,7 @@ def read_for_storage(
         or not grant.source_key.startswith("local-")
     ):
         raise SourceError("retention_denied")
-    return _read(path, grant, half_days)
+    return _read(path, grant, half_days, accepted_hash)
 
 
 def summary(batch: Batch, cutoff: datetime | None = None) -> dict[str, object]:

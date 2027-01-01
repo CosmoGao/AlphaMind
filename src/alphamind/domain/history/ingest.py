@@ -12,7 +12,7 @@ from alphamind.sources.contracts import Grant, StrictModel
 from alphamind.sources.files import read_for_storage, read_object
 
 from .contracts import Access, Envelope
-from .store import append_batch, lock, records, validate_market
+from .store import accepted_daily_hash, append_batch, lock, records, validate_market
 
 
 class SourceFile(StrictModel):
@@ -43,7 +43,10 @@ def import_local(db: Session, path: Path) -> list[dict[str, Any]]:
                         if row["session"] == "half"
                     )
                     batch = read_for_storage(
-                        source, Grant.model_validate(grant.model_dump()), half_days=halves
+                        source,
+                        Grant.model_validate(grant.model_dump()),
+                        half_days=halves,
+                        accepted_hash=lambda row: accepted_daily_hash(db, "verified_real", row),
                     )
                     counts = append_batch(db, grant, "verified_real", batch.layout, batch.records)
                 else:

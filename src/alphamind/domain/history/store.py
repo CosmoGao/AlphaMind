@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from alphamind.db.models import HistoryBatch, HistoryRecord
 from alphamind.domain.synthetic import digest
 from alphamind.sources.common import SourceError
-from alphamind.sources.contracts import Daily, Fact
+from alphamind.sources.contracts import SEC_ACCESSION, SEC_CIK, Daily, Fact
 
 from .contracts import FEEDS, Access, Dataset, Entry
 
@@ -70,6 +70,20 @@ def _day(row: Entry) -> date:
     return row.effective_date
 
 
+def _logical_key(dataset: Dataset, row: Entry) -> str:
+    return digest([dataset, row.market, row.kind, row.key])
+
+
+def accepted_daily_hash(db: Session, dataset: Dataset, row: Daily) -> str | None:
+    """只查指定版次，重放原版时不能取同键的最新修订。"""
+    return db.scalar(
+        select(HistoryRecord.record_hash).where(
+            HistoryRecord.logical_key == _logical_key(dataset, row),
+            HistoryRecord.revision_no == row.revision_no,
+        )
+    )
+
+
 def append_batch(
     db: Session,
     access: Access,
@@ -87,7 +101,7 @@ def append_batch(
         ):
             raise SourceError("scope_mismatch")
         # 同一明确口径的事实只接受一条权威来源链。不同来源争用同键时拒绝静默覆盖。
-        key = digest([dataset, row.market, row.kind, row.key])
+        key = _logical_key(dataset, row)
         keyed.append((key, row.revision_no, row))
     keyed.sort(key=lambda item: item[:2])
     existing = {
@@ -180,6 +194,44 @@ def timeline(rows: Sequence[Row]) -> Iterable[tuple[str, dict[str, Row]]]:
         yield day, active
 
 
+def _sec_symbols(db: Session, dataset: Dataset) -> set[tuple[str, str]]:
+    # 布局不参与去重，标准版先到时同内容的 SEC 文件不会再落库。按历版的
+    # CIK 与申报编号组合识别，不能只看最新批次的布局或把普通代码当成 CIK。
+    r, b = HistoryRecord, HistoryBatch
+    symbol = r.payload["source_symbol"].as_string()
+    return set(
+        db.execute(
+            select(b.source_key, symbol)
+            .join_from(b, r)
+            .where(
+                b.data_class == dataset,
+                b.market == "US",
+                b.kind == "fact",
+                symbol.regexp_match(SEC_CIK),
+                r.payload["source_version"].as_string().regexp_match(SEC_ACCESSION),
+            )
+            .distinct()
+        ).tuples()
+    )
+
+
+def _validate_facts(
+    db: Session, dataset: Dataset, market: str, facts: list[Row], issuers: set[str]
+) -> None:
+    ciks = _sec_symbols(db, dataset) if market == "US" else set()
+    owners: dict[tuple[object, ...], str] = {}
+    for fact in facts:
+        issuer = fact["issuer_id"]
+        symbol = fact["source_key"], fact["source_symbol"]
+        key = (*symbol, fact["metric_code"], fact["period_start"], fact["period_end"])
+        if (
+            issuer not in issuers
+            or owners.setdefault(key, issuer) != issuer
+            or (symbol in ciks and owners.setdefault(symbol, issuer) != issuer)
+        ):
+            raise SourceError("identity_conflict")
+
+
 def validate_market(db: Session, dataset: Dataset, market: str) -> None:
     """来源适配器验证单文件。此处验证跨文件、跨期、跨批关系。"""
     by = group(records(db, dataset, market))
@@ -191,21 +243,21 @@ def validate_market(db: Session, dataset: Dataset, market: str) -> None:
     for r in by["industry"] + by["action"] + by["daily"]:
         if owners.get(r["security_id"]) != r["issuer_id"]:
             raise SourceError("identity_conflict")
-    issuers = set(owners.values())
-    symbols: dict[tuple[object, ...], str] = {}
-    for f in by["fact"]:
-        key: tuple[object, ...] = (f["source_key"], f["source_symbol"])
-        if f["layout"] != "sec_revenues":
-            key += (f["metric_code"], f["period_start"], f["period_end"])
-        if (
-            f["issuer_id"] not in issuers
-            or symbols.setdefault(key, f["issuer_id"]) != f["issuer_id"]
-        ):
-            raise SourceError("identity_conflict")
+    _validate_facts(db, dataset, market, by["fact"], set(owners.values()))
     bars: dict[str, list[Row]] = defaultdict(list)
     for bar in by["daily"]:
         bars[bar["trade_date"]].append(bar)
+    exits: dict[str, list[Row]] = defaultdict(list)
+    for event in by["listing"]:
+        if event["state"] == "delisted":
+            exits[event["effective_date"]].append(event)
+    # 仅入库时用完整时间线核对每段上市期。更名、停复牌不重置最后一根日线。
+    last_bar: dict[str, str] = {}
     for day, active in timeline(by["listing"] + by["daily"]):
+        for event in exits[day]:
+            last = last_bar.pop(event["security_id"], None)
+            if last is not None and last > event["last_trade_date"]:
+                raise SourceError("listing_conflict")
         for bar in bars[day]:
             if calendar.get(day) not in ("regular", "half"):
                 raise SourceError("missing_session")
@@ -216,6 +268,7 @@ def validate_market(db: Session, dataset: Dataset, market: str) -> None:
                 or listing["ticker"] != bar["source_symbol"]
             ):
                 raise SourceError("listing_conflict")
+            last_bar[bar["security_id"]] = day
 
 
 def availability(

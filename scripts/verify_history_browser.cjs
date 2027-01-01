@@ -19,8 +19,14 @@ async function check(browser, width, height, colorScheme) {
   const el = (selector) => page.locator(selector);
   const visible = (message) => page.getByText(message, { exact: false }).first().waitFor();
   const key = async (selector) => {
-    await el(selector).focus();
+    const target = el(selector);
+    await target.waitFor({ state: "visible" });
+    await target.focus();
     await page.keyboard.press("Enter");
+  };
+  const navigate = async (view) => {
+    await key(`a[href="#${view}"]`);
+    await el(`#${view} button`).waitFor({ state: "visible" });
   };
   async function screen(name) {
     assert(
@@ -93,21 +99,31 @@ async function check(browser, width, height, colorScheme) {
   await screen("detail");
   await page.keyboard.press("Escape");
   assert(await el(detail).evaluate((e) => e === document.activeElement));
+  await key("#freeze");
+  await visible("已冻结全市场快照");
+  assert.equal(await el("tbody tr").count(), 3);
   if (width === 1366) {
-    await key("#freeze");
-    await visible("已冻结全市场快照");
-    assert.equal(await el("tbody tr").count(), 3);
     if (!(await el("#demo").evaluate((e) => e.open))) await key("#demo summary");
     await key("#later");
     await visible("合成演示新增 6");
     await el("tbody").getByText("2.7", { exact: true }).waitFor();
-    await key('a[href="#snapshots"]');
+  }
+  // 宽屏冻结原版，窄屏冻结更正后版本。每次切换都要实际发出且完成一次回读。
+  const price = width === 1366 ? "2.5" : "2.7";
+  let reads = 0;
+  page.on("request", (request) => {
+    if (request.url().includes("/history/snapshots/")) reads++;
+  });
+  for (let count = 1; count <= 24; count++) {
+    await navigate("snapshots");
     await key("#snapshots button");
     await visible("已按冻结记录回读");
-    await el("tbody").getByText("2.5", { exact: true }).waitFor();
-    await screen("frozen");
-    await key('a[href="#pool"]');
+    await el("tbody").getByText(price, { exact: true }).waitFor();
+    assert.equal(reads, count);
+    if (count === 1) await screen("frozen");
+    await navigate("pool");
   }
+  console.log(`${width}px 键盘切换后成功回读 ${reads} 次`);
   for (const market of ["US", "CN_A", "HK"]) {
     await el("[name=market]").selectOption(market);
     await key("#pool button");

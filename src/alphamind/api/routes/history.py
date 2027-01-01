@@ -71,6 +71,6 @@ def read(db: Database, snapshot_id: Annotated[int, Path(ge=1, le=2**31 - 1)]) ->
 def coverage(
     db: Database, market: Market, trade_date: TradeDay, cutoff: str, data_class: Dataset
 ) -> dict[str, str]:
-    return store.availability(
-        db, data_class, market, trade_date, query.parse_cutoff(market, cutoff)
-    )
+    instant = query.parse_cutoff(market, cutoff)
+    query.validate_cutoff(market, trade_date, instant)
+    return store.availability(db, data_class, market, trade_date, instant)

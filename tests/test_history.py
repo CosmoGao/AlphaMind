@@ -15,6 +15,7 @@ from alphamind.domain.history.ingest import import_local
 from alphamind.sources.common import SourceError
 from alphamind.sources.contracts import CURRENCIES, ZONES
 from alphamind.sources.examples import example
+from tests.test_sources import projected
 
 ROOT = "/api/v1/history"
 PARAMS = {
@@ -121,8 +122,19 @@ def test_late_revision_preserves_frozen_and_cutoff(client, db):
     "cutoff", ["2024-03-10T02:30", "2024-11-03T01:30", "invalid", "2024-03-15T03:00:00Z"]
 )
 def test_market_local_cutoff(client, cutoff):
-    r = client.get(ROOT + "/as-of", params=PARAMS | {"market": "US", "cutoff": cutoff})
-    assert r.status_code == 409 and r.json()["code"] in ("invalid_time", "invalid_cutoff")
+    for path in ("/as-of", "/coverage"):
+        r = client.get(ROOT + path, params=PARAMS | {"market": "US", "cutoff": cutoff})
+        assert r.status_code == 409 and r.json()["code"] in ("invalid_time", "invalid_cutoff")
+
+
+@pytest.mark.parametrize("market", demo.MARKETS)
+def test_cutoff_at_market_midnight(client, market):
+    midnight = "2024-03-15T04:00:00Z" if market == "US" else "2024-03-14T16:00:00Z"
+    for path in ("/as-of", "/coverage"):
+        params = PARAMS | {"market": market, "cutoff": "2024-03-01T09:00"}
+        error = client.get(ROOT + path, params=params)
+        assert error.status_code == 409 and error.json()["code"] == "invalid_cutoff"
+        assert client.get(ROOT + path, params=params | {"cutoff": midnight}).status_code == 200
 
 
 def test_auth_and_dataset(client):
@@ -181,6 +193,19 @@ def write(path, value):
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
+def assert_rejected(db, path, reason):
+    def counts():
+        return tuple(
+            db.scalar(select(func.count()).select_from(table))
+            for table in (HistoryBatch, HistoryRecord)
+        )
+
+    before = counts()
+    with pytest.raises(SourceError, match=reason):
+        import_local(db, path)
+    assert counts() == before
+
+
 @pytest.mark.parametrize("market", demo.MARKETS)
 def test_authorized_files(db, tmp_path, market):
     inputs, _ = local_files(tmp_path, market)
@@ -196,8 +221,22 @@ def test_authorized_files(db, tmp_path, market):
     assert main_item(result)["bar"]["open"] == "2.1234567891"
     assert main_item(result)["bar"]["grant_id"] == "permission-test"
     assert not query.as_of(db, "synthetic", *args)["items"]
-    demo.seed_history(db)
+    demo.seed_history(db, "later")
     assert result == query.read_snapshot(db, sid)
+    for dataset in ("verified_real", "synthetic"):
+        for cutoff, revision in (("21:29:59.999999", 1), ("21:30:00", 2)):
+            instant = query.parse_cutoff(market, f"2024-04-01T{cutoff}Z")
+            scope = (dataset, market, date(2024, 3, 15), instant)
+            frozen = query.freeze(db, *scope)
+            assert frozen == query.freeze(db, *scope)
+            data = query.read_snapshot(db, frozen)
+            assert data == query.as_of(db, *scope)
+            item = main_item(data)
+            assert item["bar"]["revision_no"] == revenue(item)["revision_no"] == revision
+            assert all(
+                (b["source_key"] == "synthetic") == (dataset == "synthetic")
+                for b in data["batches"]
+            )
 
 
 @pytest.mark.parametrize(
@@ -336,6 +375,120 @@ def test_local_calendar_availability_and_half_day(db, tmp_path):
     assert opened["calendar"]["session"] == "half" and main_item(opened)["bar"]["close"] == "2.5"
 
 
+def test_replay_after_half_day_correction(db, tmp_path):
+    inputs, files = local_files(tmp_path)
+    ledger = tmp_path / "ledger"
+    calendar, daily = inputs["calendar"], inputs["daily"]
+    session = calendar["records"][2]
+    session["session"] = "half"
+    write(tmp_path / "calendar", calendar)
+    original, correction = daily["records"]
+    original.update(published_at="2024-03-15T04:10:00Z", available_at="2024-03-15T04:15:00Z")
+    write(tmp_path / "daily", daily | {"records": [original], "row_count": 1})
+    import_local(db, ledger)
+    args = ("verified_real", "HK", date(2024, 3, 15))
+    sid = query.freeze(db, *args, query.parse_cutoff("HK", "2024-03-15T12:15"))
+    frozen = query.read_snapshot(db, sid)
+    assert main_item(frozen)["bar"]["close"] == "2.5"
+
+    revised = session | {
+        "session": "regular",
+        "revision_no": 2,
+        "source_version": "v2",
+        "supersedes": "v1",
+        "published_at": "2024-03-16T00:00:00Z",
+        "available_at": "2024-03-16T00:00:00Z",
+        "collected_at": "2024-03-16T00:00:00Z",
+    }
+    write(tmp_path / "revision", calendar | {"records": [session, revised], "row_count": 2})
+    write(tmp_path / "update", {"files": [files[0] | {"file": "revision"}]})
+    assert import_local(db, tmp_path / "update")[0]["inserted"] == 1
+    later = query.parse_cutoff("HK", "2024-04-02T05:30")
+    assert main_item(query.as_of(db, *args, later))["bar"] is None
+    assert all(r["inserted"] == 0 for r in import_local(db, ledger))
+
+    # 同日另一证券、新修订均须遵循最新收市时刻，旧版也不能趁重送改价。
+    peer = original | {
+        "issuer_id": "SYN-PEER",
+        "security_id": "SYN-PEER-HK",
+        "source_symbol": "PEER",
+    }
+    early = correction | {"published_at": "2024-03-15T08:09:59Z"}
+    for row in (peer, early):
+        write(tmp_path / "daily", daily | {"records": [original, row]})
+        assert_rejected(db, ledger, "before_close")
+    write(tmp_path / "daily", daily | {"records": [original | {"close": "2.6"}, correction]})
+    assert_rejected(db, ledger, "version_conflict")
+
+    write(tmp_path / "daily", daily)
+    assert sum(r["inserted"] for r in import_local(db, ledger)) == 1
+    assert all(r["inserted"] == 0 for r in import_local(db, ledger))
+    bar = main_item(query.as_of(db, *args, later))["bar"]
+    assert bar["close"] == "2.7" and bar["supersedes_id"] == main_item(frozen)["bar"]["id"]
+    db.expire_all()
+    assert query.read_snapshot(db, sid) == frozen
+
+
+@pytest.mark.parametrize("market", demo.MARKETS)
+@pytest.mark.parametrize("first", [None, "daily", "exit"])
+def test_last_trade_date_conflict(db, tmp_path, market, first):
+    inputs, files = local_files(tmp_path, market)
+    ledger = tmp_path / "ledger"
+    listing = inputs["listing"]
+    if first == "daily":
+        import_local(db, ledger)
+    listing["records"].append(
+        listing["records"][1]
+        | {"state": "delisted", "effective_date": "2024-03-18", "last_trade_date": "2024-03-14"}
+    )
+    listing["row_count"] += 1
+    write(tmp_path / "listing", listing)
+    if first == "exit":
+        write(tmp_path / "prior", {"files": [f for f in files if f["file"] != "daily"]})
+        import_local(db, tmp_path / "prior")
+    assert_rejected(db, ledger, "listing_conflict")
+
+
+@pytest.mark.parametrize("market", demo.MARKETS)
+def test_delisting_visibility_and_ticker_reuse(db, tmp_path, market):
+    inputs, _ = local_files(tmp_path, market)
+    listing = inputs["listing"]
+    active = listing["records"][1]
+    listing["records"].extend(
+        [
+            active | {"effective_date": "2024-03-18", "security_id": "SYN-SECOND", "ticker": "OLD"},
+            active
+            | {
+                "state": "delisted",
+                "effective_date": "2024-03-18",
+                "last_trade_date": "2024-03-15",
+                "published_at": "2024-03-18T21:00:00Z",
+                "available_at": "2024-03-18T21:30:00Z",
+                "collected_at": "2024-03-18T22:00:00Z",
+            },
+        ]
+    )
+    listing["row_count"] += 2
+    write(tmp_path / "listing", listing)
+    import_local(db, tmp_path / "ledger")
+    args = ("verified_real", market)
+    known = query.parse_cutoff(market, "2024-03-18T21:30:00Z")
+    # 已公布但尚未生效，以及已生效但还不可用，均不能回写退市。
+    prior = query.freeze(db, *args, date(2024, 3, 15), known)
+    earlier = query.read_snapshot(db, prior)
+    assert main_item(earlier)["bar"]["trade_date"] == "2024-03-15"
+    assert next(i for i in earlier["items"] if i["ticker"] == "OLD")["issuer_id"] == "SYN-OLD"
+    day = date(2024, 3, 18)
+    pending = query.parse_cutoff(market, "2024-03-18T21:29:59Z")
+    sid = query.freeze(db, *args, day, pending)
+    pair = [i for i in query.read_snapshot(db, sid)["items"] if i["issuer_id"] == "SYN-ISSUER"]
+    assert len(pair) == 2 and pair[0]["facts"] == pair[1]["facts"]
+    assert all(i["bar"] is None for i in pair) and sum(bool(i["bars"]) for i in pair) == 1
+    after = query.as_of(db, *args, day, known)
+    assert main_item(after)["ticker"] == "OLD"
+    assert any(i["security_id"] == active["security_id"] for i in after["delisted"])
+
+
 def test_no_lookahead_for_code_and_classification(db, tmp_path):
     inputs, _ = local_files(tmp_path)
     for kind in ("listing", "industry"):
@@ -361,8 +514,61 @@ def test_cross_batch_fact_owner(db, tmp_path):
         fact["issuer_id"] = "SYN-PEER"
     write(tmp_path / "fact", inputs["fact"])
     write(path, {"files": files[-1:]})
-    with pytest.raises(SourceError, match="identity_conflict"):
-        import_local(db, path)
+    assert_rejected(db, path, "identity_conflict")
+
+
+@pytest.mark.parametrize("sec_first", [True, False])
+@pytest.mark.parametrize("same_period", [True, False])
+def test_mixed_fact_layout_owner(db, tmp_path, sec_first, same_period):
+    inputs, files = local_files(tmp_path, "US")
+    sec = projected("US", "fact")
+    fields = sec["records"][0]["fields"]
+    other = inputs["fact"]["records"][0] | {
+        "issuer_id": "SYN-PEER",
+        "source_symbol": fields["cik"],
+        "source_version": fields["accn"],
+    }
+    if not same_period:
+        other.update(period_start="2022-01-01", period_end="2022-12-31", source_version="prior")
+    standard = inputs["fact"] | {"row_count": 1, "records": [other]}
+    first, second = (sec, standard) if sec_first else (standard, sec)
+    path = tmp_path / "ledger"
+    write(tmp_path / "fact", first)
+    import_local(db, path)
+    write(tmp_path / "fact", second)
+    write(path, {"files": files[-1:]})
+    assert_rejected(db, path, "identity_conflict")
+
+
+@pytest.mark.parametrize("sec", [True, False])
+def test_fact_owner_after_standard_revision(db, tmp_path, sec):
+    inputs, files = local_files(tmp_path, "US")
+    report = projected("US", "fact")
+    fields = report["records"][0]["fields"]
+    standard = inputs["fact"]
+    original, revision = standard["records"]
+    original["source_symbol"] = revision["source_symbol"] = fields["cik"]
+    if sec:
+        original["source_version"] = revision["supersedes"] = fields["accn"]
+    ledger = tmp_path / "ledger"
+    write(tmp_path / "fact", standard)
+    import_local(db, ledger)
+    write(ledger, {"files": files[-1:]})
+    if sec:
+        # 标准布局已存同版，SEC 原版仅判重，不产生新批次。
+        write(tmp_path / "fact", report)
+        assert import_local(db, ledger)[0]["inserted"] == 0
+    other = original | {
+        "issuer_id": "SYN-PEER",
+        "period_start": "2022-01-01",
+        "period_end": "2022-12-31",
+        "source_version": "prior",
+    }
+    write(tmp_path / "fact", standard | {"records": [other], "row_count": 1})
+    if sec:
+        assert_rejected(db, ledger, "identity_conflict")
+    else:
+        assert import_local(db, ledger)[0]["inserted"] == 1
 
 
 def test_cli_file_import(db, tmp_path, monkeypatch, capsys):
