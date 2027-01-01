@@ -8,7 +8,8 @@ import pytest
 from alphamind.domain.backtest import from_history, run
 from alphamind.domain.backtest.history import fee_v1
 from alphamind.domain.backtest.tape import Tape
-from alphamind.domain.history import demo, query
+from alphamind.domain.history import demo, query, store
+from alphamind.domain.history.contracts import Calendar
 
 
 def fee(side):
@@ -35,16 +36,24 @@ def fee(side):
     }
 
 
+def freeze_day(db, day):
+    key = query.freeze(
+        db, "synthetic", "US", date.fromisoformat(day), query.parse_cutoff("US", day + "T18:00")
+    )
+    return {"id": key, **query.read_snapshot(db, key)}
+
+
 @pytest.fixture
 def views(db):
     demo.seed_history(db)
-    ids = [
-        query.freeze(
-            db, "synthetic", "US", date.fromisoformat(day), query.parse_cutoff("US", day + "T18:00")
-        )
-        for day in demo.DAYS
-    ]
-    return [{"id": i, **query.read_snapshot(db, i)} for i in ids]
+    return [freeze_day(db, day) for day in demo.DAYS]
+
+
+def replay(views):
+    for view in views:
+        for session in view["sessions"]:
+            session["settlement_days"] = 2
+    return Tape(from_history(views, [fee("buy"), fee("sell")]))
 
 
 def test_snapshot_reads(db, views):
@@ -147,15 +156,94 @@ def test_reject_wrong_cutoff_even_when_next_view_has_the_bar(db, views):
 def test_explicit_industry_gap_blocks_old_row_at_cutoff(views):
     sid = "SYN-LISTING-US"
     for view in views:
-        for session in view["sessions"]:
-            session["settlement_days"] = 2
         item = next(i for i in view["items"] if i["security_id"] == sid)
         if view == views[1]:
             item["industry"] = None
             item["gaps"].append("missing_industry")
         else:
             item["industry"]["sector_code"] = "20" if view == views[0] else "30"
-    tape = Tape(from_history(views, [fee("buy"), fee("sell")]))
+    tape = replay(views)
     assert tape.frame(0).sectors[sid] == "20"
     assert sid not in tape.frame(1).sectors
     assert tape.frame(2).sectors[sid] == "30"
+
+
+def test_backfilled_early_close_keeps_friday_frame_and_decision(db, views):
+    friday, monday = demo.DAYS[2:]
+    original = replay(views[:3])
+    decision = run(original.data)["decisions"][0]
+    assert decision["cutoff"] == "2024-03-15T22:00:00+00:00"
+    assert len(original.frame(2).bars) == 2
+    correction = Calendar.model_validate(
+        dict(
+            demo.references("US")["calendar"][2],
+            kind="calendar",
+            source_key="synthetic",
+            market="US",
+            session="half",
+            revision_no=2,
+            source_version="v2",
+            supersedes="v1",
+            published_at="2024-03-12T12:00:00Z",
+            available_at="2024-03-12T13:00:00Z",
+            collected_at=monday + "T12:00:00Z",
+        )
+    )
+    store.append_batch(db, demo._access("US", "calendar"), "synthetic", "standard", [correction])
+    store.validate_market(db, "synthetic", "US")
+    later = freeze_day(db, monday)
+    amended = next(s for s in later["sessions"] if s["effective_date"] == friday)
+    assert amended["session"] == "half"
+    extended = replay([*views[:3], later])
+    assert extended.frame(2) == original.frame(2)
+    assert run(extended.data)["decisions"][0] == decision
+
+
+def test_reject_calendar_conflicting_with_frozen_cutoff(views):
+    friday = views[2]
+    friday["sessions"] = [
+        dict(s, session="half") if s["effective_date"] == friday["trade_date"] else s
+        for s in friday["sessions"]
+    ]
+    with pytest.raises(ValueError, match="snapshot_cutoff_mismatch"):
+        replay(views)
+
+
+@pytest.mark.parametrize("backfill", [False, True])
+def test_missing_friday_plan_cannot_create_a_thursday_decision(views, backfill):
+    # 周四没有周五计划。周一仅补齐休市记录或仍缺日历，都不能倒推周四调仓。
+    monday = views[-1]
+    friday = next(s for s in monday["sessions"] if s["effective_date"] == demo.DAYS[2])
+    if backfill:
+        friday["session"] = "closed"
+    else:
+        monday["sessions"].remove(friday)
+    assert replay(views[:2]).weeks == replay([*views[:2], monday]).weeks == []
+
+
+@pytest.mark.parametrize("available", [None, "13:30", "13:31"])
+def test_industry_gap_persists_until_same_code_is_confirmed(views, available):
+    sid = "SYN-PEER-US"
+    for i, view in enumerate(views):
+        item = next(x for x in view["items"] if x["security_id"] == sid)
+        if i == 0:
+            item["industry"]["sector_code"] = "20"
+        elif i == 1 or available is None:
+            item["industry"] = None
+            item["gaps"].append("missing_industry")
+        else:
+            item["industry"].update(
+                effective_date=demo.DAYS[2],
+                record_hash="new-industry",
+                sector_code="20",
+                published_at="2024-03-15T12:00:00Z",
+                available_at=f"2024-03-15T{available}:00Z",
+            )
+    tape = replay(views)
+    assert tape.frame(1).open_sectors[sid] == "20"
+    assert sid not in tape.frame(1).sectors
+    assert tape.frame(2).open_sectors.get(sid) == ("20" if available == "13:30" else None)
+    expected = "20" if available else None
+    assert tape.frame(2).sectors.get(sid) == expected
+    assert tape.frame(3).open_sectors.get(sid) == expected
+    assert tape.frame(3).sectors.get(sid) == expected

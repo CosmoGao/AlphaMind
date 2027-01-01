@@ -190,9 +190,13 @@ def from_history(
         if previous and (cutoff <= previous or day <= last_day):
             raise ValueError("unordered_snapshot")
         session = view["calendar"]
+        today = [r for r in view["sessions"] if r["effective_date"] == view["trade_date"]]
         if (
             not session
             or session["effective_date"] != view["trade_date"]
+            or len(today) != 1
+            or today[0]["record_hash"] != session["record_hash"]
+            or today[0]["session"] != session["session"]
             or session["session"] not in ("regular", "half")
             or Session(
                 day, session["session"], session.get("settlement_days"), **_version(session)
@@ -204,7 +208,6 @@ def from_history(
         gaps.extend(
             (day, item["security_id"]) for item in view["items"] if item["industry"] is None
         )
-        last_day = day
         days.add(day)
         refs.append(f"{view.get('id', '')}:{view['snapshot_digest']}")
         batches.update(
@@ -220,11 +223,17 @@ def from_history(
             for key in ("published_at", "available_at"):
                 if isinstance(v[key], datetime) and v[key] > cutoff:
                     raise ValueError("lookahead")
-            # 后补批次即使标注了更早的可用时间，也不能改写早先已冻结的截面。
-            if previous and row["kind"] != "calendar" and isinstance(v["available_at"], datetime):
-                v["available_at"] = max(v["available_at"], previous + timedelta(microseconds=1))
+            # 包括日历在内，首次出现的版本最早只能用于上一冻结点之后。
+            if previous:
+                available = v["available_at"]
+                v["available_at"] = (
+                    max(available, previous + timedelta(microseconds=1))
+                    if isinstance(available, datetime)
+                    else max(available, last_day)
+                )
             if converted := _convert(row, view["currency"], v):
                 records.append(converted)
+        last_day = day
         previous = cutoff
     if not market or dataset not in ("verified_real", "synthetic"):
         raise ValueError("missing_snapshot")

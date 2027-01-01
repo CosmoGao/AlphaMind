@@ -71,8 +71,10 @@ class Tape:
         self.openings = {r.day: r.instant(self.market, opening=True) for r in self.sessions}
         self.listings = index(data.listings, lambda r: (r.security_id, r.effective_date))
         self.industries = index(data.industries, lambda r: (r.security_id, r.effective_date))
-        self.industry_gaps = set(data.industry_gaps)
         self.cutoffs = {r.day: r.cutoff(self.market) for r in self.sessions}
+        self.industry_gaps: dict[str, list[datetime]] = defaultdict(list)
+        for day, sid in sorted(data.industry_gaps):
+            self.industry_gaps[sid].append(self.cutoffs[day])
         self.quotes = index(data.bars, lambda r: (r.security_id, r.day))
         self.events = index(data.actions, lambda r: (r.security_id, r.action_id))
         facts = index(data.facts, lambda r: (r.issuer_id, r.metric, r.period_start, r.period_end))
@@ -149,7 +151,10 @@ class Tape:
     def sectors(self, day: date, cutoff: datetime) -> dict[str, str]:
         result = {}
         for s, row in self.current(self.industries, day, cutoff).items():
-            if (day, s) in self.industry_gaps and cutoff >= self.cutoffs[day]:
+            # 只看当时已确认的最后一次缺口。此前可见的旧版不能在下次开盘复活。
+            gaps = self.industry_gaps.get(s, [])
+            pos = bisect_right(gaps, cutoff)
+            if pos and self.visible(row, gaps[pos - 1]):
                 continue
             code = row.sector_code
             if (
@@ -296,7 +301,6 @@ class Tape:
     @cached_property
     def weeks(self) -> list[int]:
         result: list[int] = []
-        horizon = max(self.calendar)
         for i, day in enumerate(self.days):
             # 周末判断只看当天截止时的计划。后来的复市或休市只影响实际成交日。
             if result and self.days[result[-1]].isocalendar()[:2] == day.isocalendar()[:2]:
@@ -304,11 +308,7 @@ class Tape:
             cutoff = self.cutoffs[day]
             for offset in range(1, 5 - day.weekday()):
                 later = day + timedelta(days=offset)
-                if later not in self.calendar:
-                    if later > horizon:
-                        break
-                    continue
-                planned = self.latest(self.calendar[later], cutoff)
+                planned = self.latest(self.calendar.get(later, []), cutoff)
                 if not planned or planned.session != "closed":
                     break
             else:
