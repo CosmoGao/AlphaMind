@@ -25,19 +25,29 @@ from .contracts import (
     validate_records,
 )
 from .examples import example
+from .fsds import project_facts
 from .probe import PRICE_FIELDS, VOLUME
 
 MAX_FILE_BYTES = 8 * 1024 * 1024
 
 
-class _Envelope(Scope):
+class _BaseEnvelope(Scope):
     schema_version: Literal["v1"]
     timezone: str
+    row_count: int = Field(ge=1, le=10000)
+    records: list[dict[str, object]]
+
+
+class _FsdsEnvelope(_BaseEnvelope):
+    layout: Literal["sec_fsds"]
+    num_count: int = Field(ge=1, le=10000)
+    num: list[dict[str, object]]
+
+
+class _Envelope(_BaseEnvelope):
     layout: Literal[
         "standard", "alpha_daily", "sec_revenues", "daily", "hk_daily", "income", "hk_income"
     ]
-    row_count: int = Field(ge=1, le=10000)
-    records: list[dict[str, object]]
 
 
 def _vendor_date(value: object) -> str:
@@ -172,7 +182,11 @@ def _normalize(
     accepted_hash: AcceptedHash | None = None,
 ) -> Batch:
     try:
-        batch = _Envelope.model_validate(payload)
+        batch = (
+            _FsdsEnvelope.model_validate(payload)
+            if payload.get("layout") == "sec_fsds"
+            else _Envelope.model_validate(payload)
+        )
         if (batch.source_key, batch.market, batch.kind) != (
             grant.source_key,
             grant.market,
@@ -186,21 +200,30 @@ def _normalize(
         model = Daily if batch.kind == "daily" else Fact
         scope = {"source_key": batch.source_key, "market": batch.market, "kind": batch.kind}
         rows: list[Record] = []
+        if isinstance(batch, _FsdsEnvelope):
+            if batch.market != "US" or batch.kind != "fact":
+                raise SourceError("market_mismatch")
+            if batch.num_count != len(batch.num):
+                raise SourceError("count_mismatch")
+            rows.extend(project_facts(batch.records, batch.num, scope))
+        else:
+            for row in batch.records:
+                if scope.keys() & row.keys():
+                    raise SourceError("invalid_columns")
+                rows.append(model.model_validate(scope | _project_fields(batch, row)))
         cik_owners: dict[str, str] = {}
-        for row in batch.records:
-            if scope.keys() & row.keys():
-                raise SourceError("invalid_columns")
-            record = model.model_validate(scope | _project_fields(batch, row))
+        for record in rows:
             # 同一 CIK 跨报告期仍指向同一申报人。交易代码可能复用，不能套用此规则。
             if (
-                batch.layout == "sec_revenues"
+                batch.layout in ("sec_revenues", "sec_fsds")
                 and cik_owners.setdefault(record.source_symbol, record.issuer_id)
                 != record.issuer_id
             ):
                 raise SourceError("identity_conflict")
-            rows.append(record)
         validated = validate_records(batch, tuple(rows), half_days, accepted_hash)
-    except ValidationError:
+    except ValidationError as exc:
+        if any({"published_at", "available_at"} & set(e["loc"]) for e in exc.errors()):
+            raise SourceError("invalid_time") from None
         raise SourceError("invalid_columns") from None
     except OverflowError:
         raise SourceError("invalid_time") from None

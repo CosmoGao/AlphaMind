@@ -3,11 +3,12 @@
 import hashlib
 import json
 import re
+from calendar import isleap
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, Self, TypeVar
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, computed_field, model_validator
@@ -63,6 +64,9 @@ Identifier = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,95}$")
 Instant = Annotated[datetime, BeforeValidator(instant)]
 Day = Annotated[date, BeforeValidator(_date)]
 Amount = Annotated[Decimal, BeforeValidator(_amount)]
+# 仅扩展列在未提供时从标准载荷和 record_hash 一并省略。v1 的空值仍参与摘要。
+T = TypeVar("T")
+Extension = Annotated[T | None, Field(exclude_if=lambda value: value is None)]
 
 
 class StrictModel(BaseModel):
@@ -86,6 +90,27 @@ class Permissions(StrictModel):
     can_derive: bool = False
     can_display: bool = False
     can_redistribute: bool = False
+
+
+class LocalGrant(Permissions):
+    source_key: Identifier
+    market: Market
+
+    def check(self, dataset: Literal["verified_real", "synthetic"]) -> None:
+        allowed = (
+            self.source_key == "synthetic"
+            if dataset == "synthetic"
+            else self.source_key.startswith("local-") and len(self.source_key) > 6
+        )
+        if not (
+            allowed
+            and self.data_class == dataset
+            and self.can_validate
+            and self.can_retain
+            and self.can_display
+            and self.can_derive
+        ):
+            raise SourceError("permission_denied")
 
 
 class Grant(Permissions, Scope):
@@ -154,6 +179,10 @@ class Daily(Revision):
     low: Amount
     close: Amount
     volume: int = Field(ge=0, le=2**63 - 1)
+    open_tradable: Extension[bool] = None
+    halted_at_open: Extension[bool] = None
+    limit_up_open: Extension[bool] = None
+    limit_down_open: Extension[bool] = None
 
     @property
     def key(self) -> tuple[object, ...]:
@@ -161,6 +190,10 @@ class Daily(Revision):
 
     @model_validator(mode="after")
     def check_prices(self) -> Self:
+        if (self.halted_at_open and self.open_tradable) or (
+            self.limit_up_open and self.limit_down_open
+        ):
+            raise SourceError("invalid_open")
         if not (0 < self.low <= self.high and self.open > 0 and self.close > 0):
             raise SourceError("invalid_price")
         if self.range_session == "full" and not (
@@ -170,12 +203,37 @@ class Daily(Revision):
         return self
 
 
-class Fact(Revision):
+class SecIdentity(StrictModel):
+    """标准化后的 SUB 身份。保留显式空 SIC，与没有 SUB 证据区分。"""
+
+    cik: str = Field(pattern=SEC_CIK)
+    sic: str | None = Field(pattern=r"^[0-9]{4}$")
+
+
+class FilingFields(StrictModel):
+    """财报与历史行业共用的申报原件字段，独立于各来源的可用时点。"""
+
+    fiscal_year: Extension[Annotated[int, Field(ge=1000, le=9999)]] = None
+    fiscal_period: Extension[Identifier] = None
+    form_type: Extension[Annotated[str, Field(pattern=r"^[A-Za-z0-9./_-]{1,32}$")]] = None
+    filed_date: Extension[Day] = None
+    accepted_at: Extension[Instant] = None
+    sec_sub: Extension[SecIdentity] = None
+
+
+def full_year(start: date, end: date) -> bool:
+    """原件起止均含当日，支持公历年度和按周结账的 52/53 周年度。"""
+    february = start.year if start.month <= 2 else start.year + 1
+    return (end - start).days + 1 in (52 * 7, 53 * 7, 365 + isleap(february))
+
+
+class Fact(Revision, FilingFields):
     metric_code: Literal["revenue", "net_income", "operating_cash_flow", "liabilities", "assets"]
     period_start: Day | None
     period_end: Day
     unit: Literal["currency"]
     value: Amount
+    consolidation_scope: Extension[Identifier] = None
 
     @property
     def key(self) -> tuple[object, ...]:
@@ -183,6 +241,16 @@ class Fact(Revision):
 
     @model_validator(mode="after")
     def check_period(self) -> Self:
+        if self.sec_sub and (
+            self.market != "US"
+            or not re.fullmatch(SEC_ACCESSION, self.source_version)
+            or self.source_symbol != self.sec_sub.cik
+        ):
+            raise SourceError("identity_conflict")
+        if self.accepted_at and self.accepted_at >= self.published_at:
+            raise SourceError("invalid_time")
+        if self.form_type == "10-K/A" and self.revision_no == 1:
+            raise SourceError("invalid_revision")
         if self.metric_code in ("assets", "liabilities"):
             if self.period_start is not None:
                 raise SourceError("invalid_period")

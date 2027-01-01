@@ -1,10 +1,11 @@
 """跨批去重与历史身份核验。导入方一次提交多份文件，冲突时回滚整个保存点。"""
 
+import re
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from datetime import date, datetime
 from itertools import groupby
-from operator import attrgetter
+from operator import itemgetter
 from typing import Any
 
 from sqlalchemy import ARRAY, Integer, any_, bindparam, case, func, select, text
@@ -13,7 +14,7 @@ from sqlalchemy.orm import Session
 from alphamind.db.models import HistoryBatch, HistoryRecord
 from alphamind.domain.synthetic import digest
 from alphamind.sources.common import SourceError
-from alphamind.sources.contracts import SEC_ACCESSION, SEC_CIK, Daily, Fact
+from alphamind.sources.contracts import SEC_ACCESSION, SEC_CIK, Daily, Fact, instant
 
 from .contracts import FEEDS, Access, Dataset, Entry
 
@@ -196,31 +197,88 @@ def timeline(rows: Sequence[Row]) -> Iterable[tuple[str, dict[str, Row]]]:
         yield day, active
 
 
-def _sec_symbols(db: Session, dataset: Dataset) -> set[tuple[str, str]]:
-    # 布局不参与去重，标准版先到时同内容的 SEC 文件不会再落库。按历版的
-    # CIK 与申报编号组合识别，不能只看最新批次的布局或把普通代码当成 CIK。
+FILING_FIELDS = (
+    "form_type",
+    "fiscal_year",
+    "fiscal_period",
+    "filed_date",
+    "accepted_at",
+    "period_end",
+)
+
+
+def validate_filings(
+    rows: Iterable[Row], *, require_evidence: bool = False
+) -> set[tuple[str, str]]:
+    """按申报而非证券核对历版 SUB。一份申报可用于多个证券、指标和来源。"""
+    filings: dict[str, Row] = defaultdict(dict)
+    owners: dict[str, str] = {}
+    symbols = set()
+    for row in rows:
+        if row["kind"] not in ("fact", "industry") or row["market"] != "US":
+            continue
+        adsh = row["source_version"]
+        if not re.fullmatch(SEC_ACCESSION, adsh):
+            continue
+        sub = row.get("sec_sub")
+        issuer = row["issuer_id"]
+        identity = {"issuer_id": issuer}
+        # 旧投影缺少原件字段仍能回读，不能据此通过实证审计。
+        if (
+            require_evidence
+            and not sub
+            and (row.get("layout") == "sec_fsds" or row.get("taxonomy") == "SEC-SIC")
+        ):
+            raise SourceError("missing_sec_identity")
+        if sub:
+            if require_evidence and (
+                any(row.get(k) is None for k in FILING_FIELDS)
+                or (row["kind"] == "industry" and not row.get("period_start"))
+            ):
+                raise SourceError("missing_filing_evidence")
+            identity.update(sub)
+        elif row["kind"] == "fact" and re.fullmatch(SEC_CIK, row["source_symbol"]):
+            # M1 的标准布局和 sec_revenues 不含 SIC，仍按 CIK 核对归属。
+            identity["cik"] = row["source_symbol"]
+        elif row.get("taxonomy") == "SEC-SIC":
+            if code := row.get("industry_code"):
+                identity["sic"] = code
+        else:
+            continue
+        filing = filings[adsh]
+        for name, value in identity.items():
+            if filing.setdefault(name, value) != value:
+                raise SourceError("identity_conflict")
+        if cik := identity.get("cik"):
+            if owners.setdefault(cik, issuer) != issuer:
+                raise SourceError("identity_conflict")
+            symbols.add((row["source_key"], cik))
+        # 旧版营收可能是申报内的比较期，只有原件或年度选列才声明本期。
+        if sub or row.get("fiscal_period") == "FY":
+            for name in (*FILING_FIELDS, "period_start", "revision_no", "supersedes"):
+                field = row.get(name)
+                # 期末资产等时点项没有期初，由同版流量项和行业投影交叉核对。
+                if field is not None and filing.setdefault(name, field) != field:
+                    raise SourceError("filing_conflict")
+    return symbols
+
+
+def _filings(db: Session, dataset: Dataset) -> Iterable[Row]:
+    # 在同一导入保存点检查存量与新增申报，不能让更正版遮蔽原版冲突。
     r, b = HistoryRecord, HistoryBatch
-    symbol = r.payload["source_symbol"].as_string()
-    return set(
-        db.execute(
-            select(b.source_key, symbol)
-            .join_from(b, r)
-            .where(
-                b.data_class == dataset,
-                b.market == "US",
-                b.kind == "fact",
-                symbol.regexp_match(SEC_CIK),
-                r.payload["source_version"].as_string().regexp_match(SEC_ACCESSION),
-            )
-            .distinct()
-        ).tuples()
+    return db.scalars(
+        select(r.payload)
+        .join(b)
+        .where(
+            b.data_class == dataset,
+            b.market == "US",
+            b.kind.in_(("fact", "industry")),
+            r.payload["source_version"].as_string().regexp_match(SEC_ACCESSION),
+        )
     )
 
 
-def _validate_facts(
-    db: Session, dataset: Dataset, market: str, facts: list[Row], issuers: set[str]
-) -> None:
-    ciks = _sec_symbols(db, dataset) if market == "US" else set()
+def _validate_facts(facts: list[Row], issuers: set[str], ciks: set[tuple[str, str]]) -> None:
     owners: dict[tuple[object, ...], str] = {}
     for fact in facts:
         issuer = fact["issuer_id"]
@@ -236,7 +294,20 @@ def _validate_facts(
 
 def validate_market(db: Session, dataset: Dataset, market: str) -> None:
     """来源适配器验证单文件。此处验证跨文件、跨期、跨批关系。"""
-    by = group(records(db, dataset, market))
+    ciks = validate_filings(_filings(db, dataset)) if market == "US" else set()
+    validate_rows(records(db, dataset, market), ciks)
+    r, b = HistoryRecord, HistoryBatch
+    versions = (
+        select(r.available_at, r.payload)
+        .join(b)
+        .where(b.data_class == dataset, b.market == market, b.kind.in_(("listing", "daily")))
+        .order_by(r.available_at)
+    )
+    validate_listing_history(db.execute(versions).tuples())
+
+
+def validate_rows(rows: list[Row], ciks: set[tuple[str, str]]) -> None:
+    by = group(rows)
     owners: dict[str, str] = {}
     calendar = {r["effective_date"]: r["session"] for r in by["calendar"]}
     for r in by["listing"]:
@@ -245,34 +316,33 @@ def validate_market(db: Session, dataset: Dataset, market: str) -> None:
     for r in by["industry"] + by["action"] + by["daily"]:
         if owners.get(r["security_id"]) != r["issuer_id"]:
             raise SourceError("identity_conflict")
-    _validate_facts(db, dataset, market, by["fact"], set(owners.values()))
+    _validate_facts(by["fact"], set(owners.values()), ciks)
     _validate_timeline(by["listing"], by["daily"], calendar)
-    _validate_listing_history(db, dataset, market)
 
 
-def _validate_listing_history(db: Session, dataset: Dataset, market: str) -> None:
-    """按可见时点重放所有版本，避免后来的更正掩盖曾经可见的冲突。"""
-    r, b = HistoryRecord, HistoryBatch
-    versions = (
-        select(r.logical_key, r.revision_no, r.published_at, r.available_at, r.payload)
-        .join(b)
-        .where(b.data_class == dataset, b.market == market, b.kind.in_(("listing", "daily")))
-        .order_by(r.available_at)
+def listing_versions(rows: Iterable[Row]) -> list[tuple[datetime, Row]]:
+    """文件和冻结清单按实际时刻排序，等价时区必须落在同一组。"""
+    return sorted(
+        ((instant(r["available_at"]), r) for r in rows if r["kind"] in ("listing", "daily")),
+        key=itemgetter(0),
     )
+
+
+def validate_listing_history(versions: Iterable[tuple[datetime, Row]]) -> None:
+    """按可用时刻升序重放单个市场的名册和日线，不让更正掩盖曾经可见的冲突。"""
     listings: dict[str, dict[str, Row]] = defaultdict(dict)
     daily: dict[str, dict[str, Row]] = defaultdict(dict)
-    # 表约束保证公布时间不晚于可用时间。两个相邻可用时点之间的选版不会变。
-    for cutoff, changes in groupby(db.execute(versions), key=attrgetter("available_at")):
+    # 契约与表约束均保证公布时间不晚于可用时间。
+    for _, changes in groupby(versions, key=itemgetter(0)):
         changed_listings: set[str] = set()
         changed_bars: dict[str, dict[str, Row]] = defaultdict(dict)
         # 同一时刻的记录共同生效，先按逻辑键选最高版，再检查整组。
-        for key, revision, published, _, row in changes:
-            if published > cutoff:
-                continue
+        for _, row in changes:
             security = row["security_id"]
             is_listing = row["kind"] == "listing"
+            key = row["effective_date"] if is_listing else row["trade_date"]
             current = (listings if is_listing else daily)[security]
-            if key in current and current[key]["revision_no"] >= revision:
+            if key in current and current[key]["revision_no"] >= row["revision_no"]:
                 continue
             current[key] = row
             if is_listing:
@@ -302,7 +372,7 @@ def _validate_timeline(
     for event in listings:
         if event["state"] == "delisted":
             exits[event["effective_date"]].append(event)
-    # 仅入库时用完整时间线核对每段上市期。更名、停复牌不重置最后一根日线。
+    # 用完整时间线核对每段上市期。更名、停复牌不重置最后一根日线。
     last_bar: dict[str, str] = {}
     for day, active in timeline(listings + daily):
         for event in exits[day]:

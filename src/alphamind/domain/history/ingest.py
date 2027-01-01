@@ -8,10 +8,10 @@ from pydantic import Field, ValidationError
 from sqlalchemy.orm import Session
 
 from alphamind.sources.common import SourceError
-from alphamind.sources.contracts import Grant, StrictModel
+from alphamind.sources.contracts import AcceptedHash, Grant, StrictModel
 from alphamind.sources.files import read_for_storage, read_object
 
-from .contracts import Access, Envelope
+from .contracts import Access, Entry, Envelope
 from .store import accepted_daily_hash, append_batch, lock, records, validate_market
 
 
@@ -22,6 +22,26 @@ class SourceFile(StrictModel):
 
 class Ledger(StrictModel):
     files: list[SourceFile] = Field(min_length=1, max_length=100)
+
+
+def read_source(
+    source: Path,
+    grant: Access,
+    halves: frozenset[date],
+    accepted_hash: AcceptedHash | None = None,
+) -> tuple[str, tuple[Entry, ...]]:
+    """导入和离线审计共用同一文件解析、权限及版本校验。"""
+    grant.check("verified_real")
+    if grant.kind in ("daily", "fact"):
+        batch = read_for_storage(
+            source,
+            Grant.model_validate(grant.model_dump()),
+            half_days=halves,
+            accepted_hash=accepted_hash,
+        )
+        return batch.layout, batch.records
+    envelope = Envelope.model_validate(read_object(source))
+    return envelope.layout, tuple(envelope.normalize(grant))
 
 
 def import_local(db: Session, path: Path) -> list[dict[str, Any]]:
@@ -36,22 +56,20 @@ def import_local(db: Session, path: Path) -> list[dict[str, Any]]:
             for item in sorted(ledger.files, key=lambda f: f.grant.kind != "calendar"):
                 grant = item.grant
                 source = path.parent / item.file
-                if grant.kind in ("daily", "fact"):
+                halves: frozenset[date] = frozenset()
+                if grant.kind == "daily":
                     halves = frozenset(
                         date.fromisoformat(row["effective_date"])
                         for row in records(db, "verified_real", grant.market, kind="calendar")
                         if row["session"] == "half"
                     )
-                    batch = read_for_storage(
-                        source,
-                        Grant.model_validate(grant.model_dump()),
-                        half_days=halves,
-                        accepted_hash=lambda row: accepted_daily_hash(db, "verified_real", row),
-                    )
-                    counts = append_batch(db, grant, "verified_real", batch.layout, batch.records)
-                else:
-                    events = Envelope.model_validate(read_object(source)).normalize(grant)
-                    counts = append_batch(db, grant, "verified_real", "standard", events)
+                layout, rows = read_source(
+                    source,
+                    grant,
+                    halves,
+                    accepted_hash=lambda row: accepted_daily_hash(db, "verified_real", row),
+                )
+                counts = append_batch(db, grant, "verified_real", layout, rows)
                 results.append({"market": grant.market, "kind": grant.kind, **counts})
             for market in {item.grant.market for item in ledger.files}:
                 validate_market(db, "verified_real", market)
