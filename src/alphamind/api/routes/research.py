@@ -20,12 +20,12 @@ SnapshotId = Annotated[int, Field(ge=1, le=2**31 - 1)]
 
 
 class Subject(Request):
-    snapshot_id: SnapshotId
+    snapshot_id: SnapshotId = Field(strict=True)
     security_id: Identifier
 
 
 class Explain(Request):
-    previous_attempt: int = Field(default=0, ge=0, le=2**31 - 2)
+    previous_attempt: int = Field(default=0, strict=True, ge=0, le=2**31 - 2)
 
 
 @router.post("")

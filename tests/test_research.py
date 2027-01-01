@@ -9,16 +9,19 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
 from alembic import command
-from alphamind.db.models import InvocationLog
+from alphamind.db.models import InvocationLog, ResearchCard
 from alphamind.domain.history import demo, query
+from alphamind.domain.history.contracts import Industry
 from alphamind.domain.history.ingest import import_local
+from alphamind.domain.history.store import append_batch
 from alphamind.domain.research import service
 from alphamind.domain.research.metrics import calculate
 from alphamind.llm.adapters.mock_runtime import MockRuntime
 from alphamind.llm.contracts import GatewayError, Route, Runtime
 from alphamind.llm.router import register, switch
-from alphamind.sources.contracts import instant
-from tests.test_history import local_files, main_item
+from alphamind.sources.contracts import Fact, instant
+from alphamind.sources.files import synthetic_batch
+from tests.test_history import local_files, main_item, write_rows
 
 ROOT = "/api/v1/history/research"
 
@@ -56,6 +59,8 @@ def test_same_snapshot_revisions_and_scope(client, db, market):
     assert first["data_class"] == "synthetic" and first["version"] == 1
     assert set(first["sections"]) == {"industry", "stock", "fundamentals"}
     assert values(first)["sector"] == "制造 · SYN-v1"
+    assert metrics(first)["breadth"]["formula"].endswith("，含本证券")
+    assert metrics(first)["growth_breadth"]["formula"].endswith("，本公司未入样")
     assert (
         values(first).items()
         >= {
@@ -117,6 +122,40 @@ def test_same_snapshot_revisions_and_scope(client, db, market):
     assert values(prior)["trend"] is values(prior)["volatility"] is values(prior)["breadth"] is None
     assert prior["ticker"] == "FORMER"
     assert client.get(ROOT, params=subject(db, "US" if market == "HK" else "HK")).json() == []
+
+
+@pytest.mark.parametrize("market", demo.MARKETS)
+def test_digest_preserves_evidence_precision_across_import_orders(db, tmp_path, market):
+    batches, _ = local_files(tmp_path, market)
+    daily, fact = batches["daily"], batches["fact"]
+    base = fact["records"][0]
+    inputs = [("2.5", "123.50", "0", "82"), ("2.5000", "123.5", "-0.00", "82.0000")]
+    cards = []
+    for order in (inputs, inputs[::-1]):
+        with db.begin_nested() as branch:
+            for index, (close, revenue, income, peer) in enumerate(order):
+                write_rows(tmp_path / "daily", daily, [daily["records"][0] | {"close": close}])
+                rows = [
+                    base | {"value": revenue},
+                    base | {"metric_code": "net_income", "value": income},
+                    base | {"issuer_id": "SYN-PEER", "source_symbol": "PEER", "value": peer},
+                ]
+                write_rows(tmp_path / "fact", fact, rows)
+                imported = import_local(db, tmp_path / "ledger")
+                if index:
+                    assert all(batch["inserted"] == 0 for batch in imported)
+            card = service.generate(db, **subject(db, market, dataset="verified_real"))
+            assert values(card)["peer_median"] == order[0][3]
+            for code, expected in zip(
+                ("close", "revenue", "net_income"), order[0][:3], strict=True
+            ):
+                metric = metrics(card)[code]
+                row = card["evidence"][str(metric["record_ids"][0])]
+                assert metric["value"] == row["close" if code == "close" else "value"] == expected
+            cards.append(card)
+            branch.rollback()
+    assert cards[0]["snapshot_digest"] == cards[1]["snapshot_digest"]
+    assert cards[0]["result_digest"] == cards[1]["result_digest"]
 
 
 def test_gaps_auth_and_input(db, client):
@@ -189,6 +228,28 @@ def runtime(db, key="first", enabled=True):
             is_global_default=key == "first",
         ),
     )
+
+
+@pytest.mark.parametrize("section", service.TASKS)
+def test_strict_json_integers_before_writes_or_calls(db, client, section):
+    demo.seed_history(db)
+    params = subject(db)
+    for invalid in (True, False, 1.0, str(params["snapshot_id"])):
+        assert client.post(ROOT, json=params | {"snapshot_id": invalid}).status_code == 422
+    assert db.scalar(select(ResearchCard.id)) is None
+    card = create(client, params)
+    assert client.get(ROOT, params=params).json()[0]["id"] == card["id"]
+    path = f"{ROOT}/{card['id']}/explain/{section}"
+    assert client.post(path, json={"previous_attempt": False}).status_code == 422
+    first = client.post(path, json={}).json()
+    assert first["explanations"][0]["status"] == "unconfigured"
+    runtime(db)
+    for invalid in (True, 1.0, "1"):
+        assert client.post(path, json={"previous_attempt": invalid}).status_code == 422
+    assert db.scalar(select(InvocationLog.id)) is None
+    assert client.get(f"{ROOT}/{card['id']}").json() == first
+    retry = client.post(path, json={"previous_attempt": 1}).json()
+    assert retry["explanations"][-1]["status"] == "succeeded"
 
 
 def test_independent_routes_and_missing_models(db, client):
@@ -306,12 +367,57 @@ def test_growth_breadth_periods_and_issuer_deduplication(db):
                 "id": revenue["id"] + 1000,
             }
         )
+    # 即使当日下跌、营收同比下降，也应标为计入分母。
+    peer["bar"]["close"] = "1"
+    peer_card = metrics(calculate(view, peer))
+    assert peer_card["breadth"]["formula"].endswith("，含本证券")
+    assert peer_card["growth_breadth"]["formula"].endswith("，含本公司")
     view["items"].append(peer | {"security_id": "other-share-class"})
     card = values(calculate(view, item))
     assert card["members"] == "3" and card["peers"] == "1"
     assert card["growth_breadth"] == "50"
     peer["facts"][-1]["period_start"] = "2022-02-01"
     assert values(calculate(view, item))["growth_breadth"] is None
+
+
+@pytest.mark.parametrize("code", ("breadth", "growth_breadth"))
+def test_excluded_subject_in_formula_and_model_choice(db, client, monkeypatch, code):
+    demo.seed_history(db)
+    runtime(db)
+    # 让停牌证券和另两家同属一个行业。它有当期营收，但没有正的上年基数。
+    old = Industry.model_validate(
+        demo.references("HK")["industry"][-1]
+        | {
+            "source_key": "synthetic",
+            "market": "HK",
+            "kind": "industry",
+            "issuer_id": "SYN-OLD",
+            "security_id": "SYN-OLD-HK",
+        }
+    )
+    append_batch(db, demo._access("HK", "industry"), "synthetic", "standard", [old])
+    base = synthetic_batch("HK", "fact").records[0].model_dump(mode="json", exclude={"record_hash"})
+    prior = base | {"period_start": "2022-01-01", "period_end": "2022-12-31", "value": "100"}
+    facts = [
+        Fact.model_validate(base | {"issuer_id": "SYN-OLD", "source_symbol": "OLD"}),
+        Fact.model_validate(prior),
+        Fact.model_validate(prior | {"issuer_id": "SYN-PEER", "source_symbol": "PEER"}),
+        Fact.model_validate(prior | {"issuer_id": "SYN-OLD", "source_symbol": "OLD", "value": "0"}),
+    ]
+    append_batch(db, demo._access("HK", "fact"), "synthetic", "standard", facts)
+    card = create(client, subject(db) | {"security_id": old.security_id})
+    metric = metrics(card)[code]
+    assert metric["value"] == ("100" if code == "breadth" else "50")
+    assert metric["formula"].endswith("本证券未入样" if code == "breadth" else "本公司未入样")
+
+    def select_metric(self, model_id, task, evidence):
+        assert metric["formula"] in evidence
+        return code
+
+    monkeypatch.setattr(MockRuntime, "invoke", select_metric)
+    result = client.post(f"{ROOT}/{card['id']}/explain/industry", json={}).json()
+    note = result["explanations"][-1]
+    assert note["metric_code"] == code and metric["formula"] in note["explanation"]
 
 
 def test_retry_after_default_removed(db, client):

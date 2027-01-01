@@ -7,6 +7,7 @@ from statistics import median, stdev
 
 from alphamind.domain.history.store import Row
 from alphamind.domain.synthetic import digest
+from alphamind.sources.contracts import canonical_decimal
 
 VERSION = "research-v1"
 NAMES = {
@@ -72,10 +73,11 @@ def period(row: Row) -> str:
 
 
 def growth_breadth(
-    ev: Evidence, basis: list[Row], issuers: dict[str, Row], current: list[Row]
+    ev: Evidence, basis: list[Row], issuers: dict[str, Row], current: list[Row], subject_issuer: str
 ) -> Row:
     """匹配上年完全相同的月日边界，不猜测闰日映射或会计期变化。"""
     pairs = growing = 0
+    included = False
     prior = []
     for row in current:
         for fact in issuers[row["issuer_id"]]["facts"]:
@@ -88,14 +90,17 @@ def growth_breadth(
                 prior.append(fact)
                 if Decimal(fact["value"]) > 0:
                     pairs += 1
+                    if row["issuer_id"] == subject_issuer:
+                        included = True
                     growing += Decimal(row["value"]) > Decimal(fact["value"])
                 break
+    membership = "含本公司" if included else "本公司未入样"
     return ev.metric(
         "growth_breadth",
         "经营景气度",
         rounded(Decimal(100 * growing) / pairs) if pairs >= 2 else None,
         "%",
-        f"营收同比增长 {growing} 家 / 上年同期基数为正的可比发行人 {pairs} 家 × 100，含本公司",
+        f"营收同比增长 {growing} 家 / 上年同期基数为正的可比发行人 {pairs} 家 × 100，{membership}",
         basis + current + prior,
         "至少需要两家同期间、同币种且上年同期营收为正的发行人",
     )
@@ -116,6 +121,8 @@ def industry(view: Row, item: Row, facts: dict[str, Row], ev: Evidence) -> Row:
     if not members:
         basis = [item["listing"]] + ([sector] if sector else [])
     bars = [i["bar"] for i in members if i["bar"]]
+    included = any(bar["security_id"] == item["security_id"] for bar in bars)
+    membership = "含本证券" if included else "本证券未入样"
     up = sum(Decimal(b["close"]) > Decimal(b["open"]) for b in bars)
     missing = "缺少有效行业分类"
     revenue = facts.get("revenue")
@@ -173,11 +180,11 @@ def industry(view: Row, item: Row, facts: dict[str, Row], ev: Evidence) -> Row:
             "价格景气度",
             breadth,
             "%",
-            f"收盘高于开盘 {up} / 有当日日线 {len(bars)} × 100，含本证券",
+            f"收盘高于开盘 {up} / 有当日日线 {len(bars)} × 100，{membership}",
             basis + bars,
             "至少需要两只证券的当日日线",
         ),
-        growth_breadth(ev, basis, issuers, revenues),
+        growth_breadth(ev, basis, issuers, revenues, item["issuer_id"]),
         ev.metric(
             "peers",
             "可比同行",
@@ -433,6 +440,14 @@ def stock(view: Row, item: Row, ev: Evidence) -> Row:
     }
 
 
+def _digest_metric(metric: Row) -> Row:
+    """仅规范化摘要副本，保留卡片和证据中的原始精度。"""
+    result = {k: v for k, v in metric.items() if k != "record_ids"}
+    if result["code"] != "sector" and result["value"] is not None:
+        result["value"] = canonical_decimal(Decimal(result["value"]))
+    return result
+
+
 def calculate(view: Row, item: Row) -> Row:
     ev = Evidence()
     facts = report(item)
@@ -449,10 +464,7 @@ def calculate(view: Row, item: Row) -> Row:
             VERSION,
             view["snapshot_digest"],
             item["security_id"],
-            {
-                key: [{k: v for k, v in m.items() if k != "record_ids"} for m in card["metrics"]]
-                for key, card in sections.items()
-            },
+            {key: [_digest_metric(m) for m in card["metrics"]] for key, card in sections.items()},
         ]
     )
     return {"sections": sections, "evidence": ev.records, "result_digest": fingerprint}
