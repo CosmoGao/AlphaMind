@@ -55,6 +55,7 @@ class Audit:
     rows: list[Row] = field(default_factory=list)
     previous: list[Row] = field(default_factory=list)
     batches: int = 0
+    batch_refs: list[str] = field(default_factory=list)
     snapshot_digest: str | None = None
     fees: tuple[Fee, ...] = ()
     cutoff: datetime | None = None
@@ -78,6 +79,7 @@ class Audit:
             reasons.append({"code": "no_verified_real_batches"})
         return {
             "verified_real_batches": self.batches,
+            "batch_refs": self.batch_refs,
             "eligible_for_real_experiment": not reasons,
             "blocking_reasons": reasons,
             "permissions": self.grants,
@@ -160,6 +162,7 @@ class Audit:
             ):
                 raise SourceError("scope_mismatch")
             self.check(grant, dataset)
+            self.batch_refs.append(f"{batch.source_key}:{batch.id}:{grant.evidence_id}")
             self.batches += int(dataset == "verified_real")
         return dataset
 

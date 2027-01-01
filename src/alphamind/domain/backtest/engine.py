@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import os
+import re
 import subprocess
 from collections import Counter
 from dataclasses import fields, is_dataclass
@@ -55,6 +57,9 @@ def provenance() -> dict[str, str | None]:
     commit = None
     if (root / ".git").exists():
         commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    elif re.fullmatch(r"[0-9a-f]{40}", os.getenv("ALPHAMIND_BUILD_COMMIT", "")):
+        commit = os.environ["ALPHAMIND_BUILD_COMMIT"]
+        lock = Path("uv.lock")
     return {
         "commit": commit,
         "lock_digest": hashlib.sha256(lock.read_bytes()).hexdigest() if lock.is_file() else None,

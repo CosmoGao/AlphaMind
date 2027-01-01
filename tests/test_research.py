@@ -344,7 +344,10 @@ def test_migration(db):
         for stmt in ("UPDATE {} SET id=id", "DELETE FROM {}", "TRUNCATE {}"):
             with pytest.raises(DBAPIError), db.begin_nested():
                 db.execute(text(stmt.format(table)))
-    with pytest.raises(RuntimeError, match="拒绝有损降级"):
+    with (
+        pytest.raises(RuntimeError, match="拒绝有损降级"),
+        cfg.attributes["connection"].begin_nested(),
+    ):
         command.downgrade(cfg, "0003")
     command.check(cfg)
     assert service.read(db, card["id"]) == result

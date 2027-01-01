@@ -1,0 +1,261 @@
+.caution {
+  color: var(--color-warning-on-subtle);
+  background: var(--color-warning-subtle);
+  padding: 6px 10px;
+}
+#warning {
+  background: var(--color-danger-subtle);
+  color: var(--color-danger-on-subtle);
+}
+section {
+  scroll-margin-block: 16px;
+}
+main {
+  font-variant-numeric: tabular-nums;
+}
+main a,
+summary {
+  color: var(--color-link);
+}
+summary {
+  cursor: pointer;
+  padding: 10px 0;
+}
+.filters,
+.inline {
+  display: flex;
+  gap: 12px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+.inline {
+  align-items: center;
+}
+.inline select {
+  width: auto;
+  max-width: 100%;
+}
+.grow {
+  flex: 1;
+  min-width: min(214px, 100%);
+}
+.filters label,
+input[type="date"] {
+  max-width: 100%;
+}
+input[type="date"] {
+  min-width: 0;
+}
+#empty:empty {
+  display: none;
+}
+#empty:not(:empty),
+#directory .buttons:not(:empty):last-of-type {
+  margin: 12px 0 0;
+}
+#notice.bad {
+  font-weight: 600;
+}
+h3 {
+  font-size: var(--font-size-body);
+  margin: 16px 0 8px;
+}
+.stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(135px, 100%), 1fr));
+  gap: 8px;
+  margin: 12px 0 16px;
+}
+.stats div {
+  background: var(--color-surface-subtle);
+  padding: 12px;
+  border-radius: var(--radius-control);
+}
+.stats strong {
+  display: block;
+  font-size: var(--font-size-title-sm);
+  margin-top: 4px;
+}
+code,
+pre {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-body);
+}
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 22rem;
+  overflow: auto;
+  padding: 12px;
+  background: var(--color-surface-subtle);
+}
+dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 8px 18px;
+}
+dt {
+  color: var(--color-text-muted);
+}
+dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+#report .history {
+  margin-top: 12px;
+  padding: 2px;
+  scrollbar-gutter: auto;
+}
+th,
+td {
+  min-width: 0;
+  white-space: nowrap;
+  padding: 10px 12px;
+  text-align: right;
+}
+th:first-child,
+td:first-child {
+  text-align: left;
+}
+tbody tr:hover {
+  background: var(--color-surface-hover);
+}
+@media (min-width: 620px) {
+  tr > :first-child {
+    position: sticky;
+    left: 0;
+    background: var(--color-surface);
+    box-shadow: 1px 0 var(--color-border);
+  }
+  thead tr > :first-child {
+    background: var(--color-surface-subtle);
+  }
+}
+#metrics tr:nth-child(5) {
+  border-top: 2px solid var(--color-control-border);
+}
+#verdict p {
+  margin: 10px 0;
+}
+#legend {
+  gap: 8px 18px;
+}
+#legend span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+#legend svg {
+  width: 30px;
+  height: 12px;
+}
+.arm0 {
+  stroke: var(--color-chart-1);
+}
+.arm1 {
+  stroke: var(--color-chart-2);
+  stroke-dasharray: 7 3;
+}
+.arm2 {
+  stroke: var(--color-chart-3);
+  stroke-dasharray: 3 3;
+}
+.arm3 {
+  stroke: var(--color-chart-4);
+  stroke-dasharray: 10 3 2 3;
+}
+#plots svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  stroke: none;
+  overflow: visible;
+}
+#plots .grid {
+  stroke: var(--color-border);
+  stroke-width: 1;
+}
+#plots text {
+  fill: var(--color-text-muted);
+  font-size: 12px;
+}
+#plots polyline {
+  stroke-width: 1.6;
+  vector-effect: non-scaling-stroke;
+}
+#plots {
+  margin: 12px 0 18px;
+}
+#orderPage,
+#weekPage {
+  margin-top: 10px;
+}
+@media (max-width: 840px) {
+  nav a {
+    flex: none;
+  }
+  nav {
+    justify-content: flex-start;
+    white-space: nowrap;
+  }
+  .filters label {
+    flex: 1 1 100%;
+  }
+  .inline {
+    width: 100%;
+  }
+  .inline select {
+    flex: 1;
+    min-width: 0;
+  }
+  .stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  dl {
+    display: block;
+  }
+  dd {
+    margin-bottom: 12px;
+  }
+  .buttons button {
+    padding-inline: 8px;
+  }
+}
+@media (max-height: 360px) {
+  body {
+    display: block;
+    height: auto;
+  }
+  header {
+    min-height: 48px;
+  }
+  main {
+    overflow: visible;
+  }
+  .wrap {
+    padding: 8px;
+  }
+}
+
+@media (min-height: 500px) {
+  main {
+    scroll-padding-top: 66px;
+  }
+  .wrap > .line {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    padding-block: 10px;
+    margin-block: -10px 6px;
+    background: var(--color-bg);
+  }
+}
+@media (max-width: 480px) {
+  .wrap > .line h1 {
+    font-size: var(--font-size-title-sm);
+  }
+  .caution {
+    font-size: var(--font-size-body);
+    padding: 4px 6px;
+  }
+}

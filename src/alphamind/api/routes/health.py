@@ -58,5 +58,6 @@ def overview() -> dict[str, Any]:
         "docs": "/docs",
         "admin": "/admin/",
         "history": "/admin/history.html",
+        "backtest": "/admin/backtest.html",
         "post": ["/api/v1/snapshots/seed", "/api/v1/snapshots/verify", "/api/v1/models/verify"],
     }
