@@ -287,3 +287,13 @@ def test_industry_and_listing_revisions_obey_both_clocks(sample):
         and tape.frame(i + 1).listings["S00"].state == "suspended"
     )
     assert "S00" not in tape.frame(i + 1).bars
+
+
+def test_reopened_friday_preserves_decision_and_weekly_budget():
+    sample = synthetic(start=date(2024, 5, 23), end=date(2024, 5, 27), size=1)
+    thu, fri, mon = sample.calendar
+    when = fri.instant("US", opening=True) - timedelta(minutes=15)
+    reopening = replace(fri, revision_no=2, published_at=when, available_at=when)
+    tape = Tape(replace(sample, calendar=(thu, replace(fri, session="closed"), mon, reopening)))
+    assert tape.days[1] == fri.day
+    assert tape.weeks == [0]

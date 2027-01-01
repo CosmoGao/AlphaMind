@@ -68,7 +68,13 @@ def labels(tape: Tape, d: Decision) -> dict[str, Any]:
     end = tape.frame(last)
     for s in d.pool:
         bar = start.bars.get(s)
-        if not bar or rejection(start.open_listings.get(s), bar, "buy"):
+        listing = start.open_listings.get(s)
+        if (
+            not bar
+            or not listing
+            or rejection(listing, bar, "buy")
+            or tape.adv_limit(s, d.index) < listing.lot_size
+        ):
             counts["untradable"] += 1
             statuses[s] = "untradable"
             continue
@@ -80,10 +86,12 @@ def labels(tape: Tape, d: Decision) -> dict[str, Any]:
             row = frame.listings.get(s)
             if row and row.state == "delisted":
                 until = j
-                if row.settled_terms:
+                # 用到期时可见的同一次退市最新条款，保留实际退出日，避免混入再上市。
+                terms = tape.latest(tape.listings[s, row.effective_date], end.cutoff)
+                if terms and terms.state == "delisted" and terms.settled_terms:
                     counts["early_liquidation"] += 1
                     status = "early_liquidation"
-                    terminal = row.settlement_amount
+                    terminal = terms.settlement_amount
                 else:
                     status = "missing_liquidation"
                 break

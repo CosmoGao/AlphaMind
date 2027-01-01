@@ -1,5 +1,6 @@
 """消费已校验的 history-v1 冻结回读值与独立 fee-v1，完全不查询当前库存。"""
 
+import re
 from collections.abc import Iterable, Mapping
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -29,6 +30,15 @@ def _version(row: Row) -> dict[str, Any]:
     }
 
 
+def _days(value: object) -> int:
+    # 冻结费表传 1–5 位十进制字符串，兼容已规范化的整数，拒收布尔与浮点。
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,5}", value):
+        return int(value)
+    if type(value) is int and 0 <= value <= 99999:
+        return value
+    raise ValueError("missing_settlement")
+
+
 def fee_v1(row: Row) -> Fee:
     fields = (
         "commission_rate",
@@ -46,17 +56,14 @@ def fee_v1(row: Row) -> Fee:
     amounts: dict[str, Any] = {k: Decimal(row[k]) for k in fields}
     if not all(n.is_finite() and n >= 0 for n in amounts.values()):
         raise ValueError("invalid_fee")
-    for field in ("settlement_days", "sellable_after_days"):
-        if type(row.get(field)) is not int or row[field] < 0:
-            raise ValueError("missing_settlement")
     return Fee(
         market=row["market"],
         currency=row["currency"],
         side=row["side"],
         effective_date=date.fromisoformat(row["effective_date"]),
         valid_until=_date(row["valid_until"]),
-        settlement_days=row["settlement_days"],
-        sellable_after_days=row["sellable_after_days"],
+        settlement_days=_days(row.get("settlement_days")),
+        sellable_after_days=_days(row.get("sellable_after_days")),
         evidence_id=row["evidence_id"],
         **amounts,
         **_version(row),
@@ -165,6 +172,7 @@ def from_history(
     previous = None
     last_day = date.min
     days = set()
+    gaps: list[tuple[date, str]] = []
     for view in snapshots:
         market = market or view["market"]
         dataset = dataset or view["data_class"]
@@ -181,6 +189,21 @@ def from_history(
         day = date.fromisoformat(view["trade_date"])
         if previous and (cutoff <= previous or day <= last_day):
             raise ValueError("unordered_snapshot")
+        session = view["calendar"]
+        if (
+            not session
+            or session["effective_date"] != view["trade_date"]
+            or session["session"] not in ("regular", "half")
+            or Session(
+                day, session["session"], session.get("settlement_days"), **_version(session)
+            ).cutoff(market)
+            != cutoff
+        ):
+            raise ValueError("snapshot_cutoff_mismatch")
+        # 已过期的行业在 M1 截面中仅返回缺口，不能从前一天的版本链恢复它。
+        gaps.extend(
+            (day, item["security_id"]) for item in view["items"] if item["industry"] is None
+        )
         last_day = day
         days.add(day)
         refs.append(f"{view.get('id', '')}:{view['snapshot_digest']}")
@@ -233,4 +256,5 @@ def from_history(
         dataset,
         dataset == "verified_real",
         () if dataset == "verified_real" else ("no_verified_real_batches",),
+        industry_gaps=tuple(gaps),
     )

@@ -68,8 +68,11 @@ class Tape:
                 self.days.append(d)
         if not self.days:
             raise ValueError("empty_calendar")
+        self.openings = {r.day: r.instant(self.market, opening=True) for r in self.sessions}
         self.listings = index(data.listings, lambda r: (r.security_id, r.effective_date))
         self.industries = index(data.industries, lambda r: (r.security_id, r.effective_date))
+        self.industry_gaps = set(data.industry_gaps)
+        self.cutoffs = {r.day: r.cutoff(self.market) for r in self.sessions}
         self.quotes = index(data.bars, lambda r: (r.security_id, r.day))
         self.events = index(data.actions, lambda r: (r.security_id, r.action_id))
         facts = index(data.facts, lambda r: (r.issuer_id, r.metric, r.period_start, r.period_end))
@@ -146,6 +149,8 @@ class Tape:
     def sectors(self, day: date, cutoff: datetime) -> dict[str, str]:
         result = {}
         for s, row in self.current(self.industries, day, cutoff).items():
+            if (day, s) in self.industry_gaps and cutoff >= self.cutoffs[day]:
+                continue
             code = row.sector_code
             if (
                 code
@@ -191,6 +196,30 @@ class Tape:
         for rows in result.values():
             rows.sort(key=lambda a: (a.ex_date, a.action_id))
         return dict(result)
+
+    def entitlements(self, day: date, cutoff: datetime) -> tuple[list[Action], list[str]]:
+        """每个行动只在首次满足除权条件时入账，事后更正不重放旧交易。"""
+        due = []
+        gaps = []
+        for (sid, key), versions in self.events.items():
+            known = self.latest(versions, cutoff)
+            if not known or known.effective_date > day:
+                continue
+            applied = None
+            for a in versions:
+                if not (a.effective_date <= a.ex_date <= day and a.ex_date in self.openings):
+                    continue
+                if (applied is None or a.ex_date < applied.ex_date) and self.latest(
+                    versions, self.openings[a.ex_date]
+                ) == a:
+                    applied = a
+            if applied and applied.ex_date == day:
+                due.append(applied)
+            if (applied and applied != known) or (
+                not applied and self.days[0] <= known.ex_date <= day
+            ):
+                gaps.append("late_action:" + sid + ":" + key)
+        return sorted(due, key=lambda a: (a.security_id, a.action_id)), gaps
 
     def frame(self, i: int) -> Frame:
         if i not in self._frames:
@@ -266,19 +295,17 @@ class Tape:
 
     @cached_property
     def weeks(self) -> list[int]:
-        result = []
+        result: list[int] = []
+        horizon = max(self.calendar)
         for i, day in enumerate(self.days):
-            if (
-                i + 1 < len(self.days)
-                and day.isocalendar()[:2] == self.days[i + 1].isocalendar()[:2]
-            ):
+            # 周末判断只看当天截止时的计划。后来的复市或休市只影响实际成交日。
+            if result and self.days[result[-1]].isocalendar()[:2] == day.isocalendar()[:2]:
                 continue
-            # 跨周前的休市若是临时宣布的，不能用后来才知道的休市反推提前调仓。
-            cutoff = self.sessions[i].cutoff(self.market)
+            cutoff = self.cutoffs[day]
             for offset in range(1, 5 - day.weekday()):
                 later = day + timedelta(days=offset)
                 if later not in self.calendar:
-                    if i + 1 == len(self.days):
+                    if later > horizon:
                         break
                     continue
                 planned = self.latest(self.calendar[later], cutoff)

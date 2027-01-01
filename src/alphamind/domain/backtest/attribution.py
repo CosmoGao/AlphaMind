@@ -16,7 +16,13 @@ class Segment:
     gross: D
 
 
-def segment(nav: D, values: dict[str, D], gains: dict[str, D], sectors: dict[str, str]) -> Segment:
+def segment(
+    nav: D,
+    values: dict[str, D],
+    gains: dict[str, D],
+    sectors: dict[str, str],
+    claim_change: D = ZERO,
+) -> Segment:
     by_sector: dict[str, D] = defaultdict(D)
     pnl: dict[str, D] = defaultdict(D)
     for s, value in values.items():
@@ -24,6 +30,8 @@ def segment(nav: D, values: dict[str, D], gains: dict[str, D], sectors: dict[str
         by_sector[k] += value
         pnl[k] += gains[s]
     by_sector[CASH] = nav - sum(values.values(), ZERO)
+    # 清算款已归入应收，未到账更正只影响该段应收估值，现金本身仍为零息。
+    pnl[CASH] = claim_change
     return Segment(
         {k: v / nav for k, v in by_sector.items()},
         {k: pnl[k] / v if v else ZERO for k, v in by_sector.items()},

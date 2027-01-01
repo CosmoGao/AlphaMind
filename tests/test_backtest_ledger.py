@@ -231,3 +231,153 @@ def test_deterministic_no_model_replay(market, monkeypatch):
             for t in row["weekly"]
         )
         assert abs(D(row["cumulative_attribution"]["residual"])) < D("1e-35")
+
+
+@pytest.mark.parametrize(("mult", "qty"), [(1, 12498), (2, 12497)])
+def test_batch_fees_cap_earlier_buys(market, mult, qty):
+    # 单股限额 50,000，价格 4，单股基础费用 0.0042。两个买单共同承担整批费用。
+    data = replace(
+        market, bars=tuple(replace(b, open=D(4), close=D(4), volume=2000000) for b in market.bars)
+    )
+    tape = Tape(data)
+    pool = {s: Factors("10", Q(), Q(1)) for s in ("S00", "S05")}
+    book = Book("price_only", mult)
+    previous = dict.fromkeys(pool, D(4))
+    book.plan(tape, Decision(149, pool, {}, rank(pool)), previous)
+    step(tape, book, 150, previous)
+    assert book.positions == dict.fromkeys(pool, qty)
+    assert len(book.orders) == 2 and book.daily[-1]["fees"] == 2 * qty * D(".0042") * mult
+    assert not book.daily[-1]["opening_breaches"]
+    assert book.nav >= qty * 4 * 20
+    assert all(o["fill"].reasons == ("risk_limit",) for o in book.orders)
+
+
+@pytest.mark.parametrize("mult", [1, 2])
+def test_industry_cap_with_frozen_sales_and_later_fees(market, mult):
+    # 同业旧仓 240,000 无法卖出，首笔只能占剩余行业额度，下一行业的买入也会扣费。
+    old = {f"S0{i}": D(12000) for i in range(5)}
+    data = replace(
+        market,
+        industries=tuple(
+            replace(row, sector_code="10") if row.security_id in old else row
+            for row in market.industries
+        ),
+        bars=tuple(
+            replace(
+                b, open=D(4), close=D(4), volume=2000000, open_tradable=b.security_id not in old
+            )
+            for b in market.bars
+        ),
+    )
+    tape = Tape(data)
+    book = Book("price_only", mult, cash=D(760000), positions=old.copy())
+    pool = {
+        "S05": Factors("10", Q(1), Q(0)),
+        "S06": Factors("11", Q(0), Q(1)),
+        "S10": Factors("10", Q(-1), Q()),
+        "S11": Factors("11", Q(-2), Q()),
+    }
+    previous = dict.fromkeys(old.keys() | pool.keys(), D(4))
+    book.plan(tape, Decision(149, pool, {}, rank(pool)), previous)
+    step(tape, book, 150, previous)
+    assert all(book.positions[s] == q for s, q in old.items())
+    assert book.positions["S05"] > 0 and book.positions["S06"] > 0
+    assert (240000 + 4 * book.positions["S05"]) * 4 <= book.nav
+    assert not book.daily[-1]["opening_breaches"]
+    assert next(o["fill"] for o in book.orders if o["security_id"] == "S05").reasons == (
+        "risk_limit",
+    )
+
+
+def test_action_moved_after_ex_date_cannot_pay_twice(market):
+    original = next(a for a in market.actions if a.amount)
+    new = market.calendar[161]
+    correction = replace(
+        original, ex_date=new.day, revision_no=2, available_at=new.instant("US", opening=True)
+    )
+    data = replace(market, actions=market.actions + (correction,))
+    tape = Tape(data)
+    book = portfolio(S00=10)
+    previous = {"S00": D(100)}
+    for i in range(160, 165):
+        previous = step(tape, book, i, previous)
+    assert book.cash == 999005 and not book.payouts
+    assert book.daily[0]["receivables"] == book.daily[1]["receivables"]
+    assert "late_action:S00:cash" in run(data)["verdict"]["invalid_reasons"]
+
+
+@pytest.mark.parametrize("opening", [True, False])
+def test_reprice_unpaid_liquidation_and_label(market, opening):
+    original = next(r for r in market.listings if r.state == "delisted")
+    change = replace(
+        original,
+        revision_no=2,
+        settlement_amount=D(2),
+        available_at=market.calendar[173].instant("US", opening=opening),
+    )
+    data = replace(market, listings=market.listings + (change,))
+    tape = Tape(data)
+    book = portfolio(S04=10)
+    previous = {"S04": D(100)}
+    for i in range(172, 177):
+        px = prices(tape, i, previous, {})
+        assert not px.gaps
+        p = book.step(tape, i, px, previous, {})
+        if i == 173:
+            assert book.nav == 999020 and book.cash == 999000
+            assert book.daily[-1]["liquidation_adjustment"] == -370
+            assert (p.overnight if opening else p.intraday).gross == -D(370) / 999390
+            flat = segment(D(100), {}, {}, {})
+            assert abs(reconcile(p, Performance(flat, flat, D(0), D(0)), {}, {})["residual"]) < D(
+                "1e-24"
+            )
+        previous = px.closing
+    assert book.daily[0]["receivables"] == [(tape.days[176], "liquidation", "S04", 390)]
+    assert book.daily[1]["receivables"] == [(tape.days[176], "liquidation", "S04", 20)]
+    assert book.cash == 999020 and not book.payouts
+    # 第 40 日恰逢退市时仅知 39，次日到期已可见更正后的 2。
+    assert labels(tape, select(tape, 132))["returns"]["S04"] == Q(-61, 100)
+    assert labels(tape, select(tape, 133))["returns"]["S04"] == Q(-98, 100)
+
+
+def test_insufficient_adv_for_opening_lot_leaves_benchmark(market):
+    data = replace(
+        market,
+        bars=tuple(replace(b, volume=5000) for b in market.bars),
+        listings=tuple(
+            replace(r, lot_size=100) if r.security_id == "S00" else r for r in market.listings
+        ),
+    )
+    tape = Tape(data)
+    d = select(tape, 149)
+    result = labels(tape, d)
+    assert tape.adv_limit("S00", 149) == 50
+    assert result["status"]["S00"] == "untradable"
+    assert "S00" not in result["excess"] and "S00" not in result["returns"]
+    assert result["counts"]["scored"] == 9
+    assert result["pool_return"] == (Q(-61, 100) + Q(1, 200)) / 9
+
+
+def test_withdrawn_or_already_paid_liquidation_requires_review(market):
+    original = next(r for r in market.listings if r.state == "delisted")
+    for i, amount, gap, paid in [
+        (173, None, "missing_liquidation:S04", 0),
+        (177, D(2), "late_liquidation:S04", 390),
+    ]:
+        revised = replace(
+            original,
+            revision_no=2,
+            settlement_amount=amount,
+            available_at=market.calendar[i].instant("US", opening=True),
+        )
+        tape = Tape(replace(market, listings=market.listings + (revised,)))
+        book = portfolio(S04=10)
+        previous = {"S04": D(100)}
+        for j in range(172, 178):
+            px = prices(tape, j, previous, {})
+            if j == i:
+                assert gap in px.gaps
+            book.step(tape, j, px, previous, {})
+            previous = px.closing
+        assert book.cash == 999000 + paid
+        assert book.payouts == ([] if paid else [(None, "liquidation", "S04", 390)])

@@ -118,3 +118,44 @@ def test_fee_contract_and_revision(views):
     tape = Tape(from_history(views, [f, correction, fee("sell")]))
     assert tape.frame(1).fees["buy"].fixed_fee == 0
     assert tape.frame(2).fees["buy"].fixed_fee == 2
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+def test_frozen_fee_day_strings(side):
+    wire = dict(fee(side), settlement_days="2", sellable_after_days="0")
+    assert fee_v1(wire) == fee_v1(fee(side))
+    for field in ("settlement_days", "sellable_after_days"):
+        for invalid in (None, "", " 2", "2.0", "-1", "+1", "２", "100000", True, 2.5, -1, 100000):
+            with pytest.raises(ValueError, match="missing_settlement"):
+                fee_v1({**wire, field: invalid})
+
+
+def test_reject_wrong_cutoff_even_when_next_view_has_the_bar(db, views):
+    day = demo.DAYS[0]
+    for hour in ["17:00", "18:01"]:
+        key = query.freeze(
+            db,
+            "synthetic",
+            "US",
+            date.fromisoformat(day),
+            query.parse_cutoff("US", day + "T" + hour),
+        )
+        with pytest.raises(ValueError, match="snapshot_cutoff_mismatch"):
+            from_history([query.read_snapshot(db, key), views[1]], [])
+
+
+def test_explicit_industry_gap_blocks_old_row_at_cutoff(views):
+    sid = "SYN-LISTING-US"
+    for view in views:
+        for session in view["sessions"]:
+            session["settlement_days"] = 2
+        item = next(i for i in view["items"] if i["security_id"] == sid)
+        if view == views[1]:
+            item["industry"] = None
+            item["gaps"].append("missing_industry")
+        else:
+            item["industry"]["sector_code"] = "20" if view == views[0] else "30"
+    tape = Tape(from_history(views, [fee("buy"), fee("sell")]))
+    assert tape.frame(0).sectors[sid] == "20"
+    assert sid not in tape.frame(1).sectors
+    assert tape.frame(2).sectors[sid] == "30"

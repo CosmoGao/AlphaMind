@@ -112,6 +112,11 @@ def _run(tape: Tape) -> dict[str, Any]:
                 key: b.step(tape, i, px, previous, previous_sectors) for key, b in books.items()
             }
             for key, book in books.items():
+                gaps.update(
+                    "missing_liquidation:" + sid
+                    for (sid, _), claim in book.claims.items()
+                    if claim.due is None
+                )
                 attribution = reconcile(
                     performances[key], performances[GROUPS[0], book.mult], px.overnight, px.intraday
                 )

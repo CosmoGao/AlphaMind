@@ -48,8 +48,10 @@ class Fill:
 class Capacity:
     name: D
     sector: D
+    reserved_fees: D = ZERO
 
     def permits(self, notional: D, fees: D) -> bool:
+        fees = max(fees, self.reserved_fees)
         return notional + fees / 20 <= self.name and notional + fees / 4 <= self.sector
 
 

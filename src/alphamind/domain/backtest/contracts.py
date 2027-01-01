@@ -163,3 +163,4 @@ class Inputs:
     data_class: DataClass = "synthetic"
     eligible_for_real_experiment: bool = False
     blocking_reasons: tuple[str, ...] = ("no_verified_real_batches",)
+    industry_gaps: tuple[tuple[date, str], ...] = ()
