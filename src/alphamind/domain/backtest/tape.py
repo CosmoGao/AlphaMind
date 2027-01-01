@@ -9,7 +9,7 @@ from decimal import Decimal
 from fractions import Fraction
 from functools import cached_property
 
-from alphamind.sources.contracts import CURRENCIES, full_year
+from alphamind.sources.contracts import CURRENCIES, full_year, us_annual_form
 
 from .contracts import Action, Bar, Fact, Fee, Industry, Inputs, Listing, Session, Side, Version
 
@@ -292,6 +292,7 @@ class Tape:
             or income.source_key != assets.source_key
             or income.fiscal_year != assets.fiscal_year
             or income.form_type != assets.form_type
+            or (self.market == "US" and income.form_type != us_annual_form(income.revision_no))
             or income.currency != assets.currency
             or assets.value <= 0
             or income.consolidation_scope != "consolidated"

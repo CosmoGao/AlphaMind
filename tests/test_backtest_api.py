@@ -213,7 +213,7 @@ def test_replay_frozen_references(db, client, monkeypatch, tmp_path):
     assert detail["evidence"]["snapshot"] == summary["snapshots"][2]
 
 
-def filing_files(root, delayed):
+def filing_files(root, delayed, initial_form="10-K"):
     files = fixture(root, full=True)
     for name in ("fees", "controls"):
         files[name] = files[name].rename(root / f"{name}.json")
@@ -241,10 +241,16 @@ def filing_files(root, delayed):
         row.update(volume=1_000_000, close=f"2.{i % 9}")
     write(root / "daily", envelope("daily", bars))
 
-    # 将同一申报转成逐指标的标准布局，两组仅改变更正资产的可用时刻。
+    # 标准财报使用独立于行业投影的申报号，以便单独改变首版表单。
+    original = "0000000000-24-000101"
     facts = []
     for f in read_for_storage(root / "fact", Grant(**grant("fact"))).records:
         row = f.model_dump(mode="json", exclude={"record_hash", "kind", "market", "source_key"})
+        if f.period_end == date(2023, 12, 31):
+            if f.revision_no == 1:
+                row.update(source_version=original, form_type=initial_form)
+            else:
+                row.update(source_version="0000000000-24-000102", supersedes=original)
         if f.revision_no == 2 and f.metric_code == "assets":
             row.update(value="80", collected_at="2024-03-11T14:30:00Z")
             if delayed:
@@ -254,9 +260,19 @@ def filing_files(root, delayed):
     return files, sorted(sessions)
 
 
-@pytest.mark.parametrize("delayed", [False, True], ids=["paired", "assets_after_cutoff"])
-def test_replay_checks_filing_at_each_decision(db, client, tmp_path, monkeypatch, delayed):
-    files, sessions = filing_files(tmp_path, delayed)
+@pytest.mark.parametrize(
+    ("initial_form", "delayed", "prior", "amended"),
+    [
+        ("10-K", False, "20/401", "-1/64"),
+        ("10-K", True, "20/401", None),
+        ("10-Q", False, None, "-1/64"),
+    ],
+    ids=["paired", "assets_after_cutoff", "quarter_mislabeled_fy"],
+)
+def test_replay_checks_filing_at_each_decision(
+    db, client, tmp_path, monkeypatch, initial_form, delayed, prior, amended
+):
+    files, sessions = filing_files(tmp_path, delayed, initial_form)
     monkeypatch.setenv("ALPHAMIND_BACKTEST_INPUTS", str(tmp_path))
     import_local(db, files["ledger"])
     assert not any(batch["inserted"] for batch in import_local(db, files["ledger"]))
@@ -266,7 +282,7 @@ def test_replay_checks_filing_at_each_decision(db, client, tmp_path, monkeypatch
         key = query.freeze(db, "verified_real", "US", date.fromisoformat(day), cutoff)
         refs.append({"id": key, "snapshot_digest": db.get(DecisionSnapshot, key).snapshot_digest})
 
-    # 两组在末日都已齐备，年度审计通过仍须逐周核对。
+    # 末日已有合法更正，年度审计通过仍须逐周核对。
     frozen = audit(
         db=db, snapshot_id=refs[-1]["id"], fees=files["fees"], controls=files["controls"]
     )
@@ -278,16 +294,14 @@ def test_replay_checks_filing_at_each_decision(db, client, tmp_path, monkeypatch
     summary = response.json()
     assert summary["is_valid"]
     url = f"{ROOT}/{summary['id']}/decisions/"
-    prior = client.get(url + "2024-03-01").json()
-    friday = client.get(url + "2024-03-08").json()
     securities = {"SYN-A", "SYN-B"}
-    for sid in securities:
-        assert Fraction(prior["pool"][sid]["fundamental"]) == Fraction(20, 401)
-    if delayed:
-        assert friday["pool"] == {}
-        assert friday["exclusions"] == dict.fromkeys(securities, "missing_fundamental")
-        assert all(friday["rankings"][g] == [] for g in GROUPS)
-    else:
-        for sid in securities:
-            assert Fraction(friday["pool"][sid]["fundamental"]) == Fraction(-1, 64)
-        assert all(dict(friday["rankings"][g]).keys() == securities for g in GROUPS)
+    for day, expected in (("2024-03-01", prior), ("2024-03-08", amended)):
+        decision = client.get(url + day).json()
+        if expected is None:
+            assert decision["pool"] == {}
+            assert decision["exclusions"] == dict.fromkeys(securities, "missing_fundamental")
+            assert all(decision["rankings"][g] == [] for g in GROUPS)
+        else:
+            for sid in securities:
+                assert Fraction(decision["pool"][sid]["fundamental"]) == Fraction(expected)
+            assert all(dict(decision["rankings"][g]).keys() == securities for g in GROUPS)

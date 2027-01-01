@@ -235,6 +235,27 @@ def test_partial_amendment_excludes_until_both_visible(sample, late_metric):
     assert_missing_fundamental(tape, 139)
 
 
+@pytest.mark.parametrize("form", ["10-Q", "10-K/A", None])
+def test_us_first_filing_requires_annual_form(sample, form):
+    facts = tuple(replace(f, form_type=form) if f.issuer_id == "IS03" else f for f in sample.facts)
+    assert_missing_fundamental(Tape(replace(sample, facts=facts)), 139)
+
+
+@pytest.mark.parametrize("form", ["10-Q/A", "10-K", None])
+def test_invalid_us_amendment_never_reuses_original(sample, form):
+    cutoff = sample.calendar[139].cutoff("US")
+    later = sample.calendar[144].cutoff("US")
+    invalid = tuple(replace(f, form_type=form) for f in amendment(sample, cutoff, cutoff))
+    corrected = tuple(
+        replace(f, revision_no=3, source_version="third") for f in amendment(sample, later, later)
+    )
+    tape = Tape(replace(sample, facts=sample.facts + invalid + corrected))
+    assert select(tape, 134).pool["S03"].fundamental == Q(21, 103)
+    assert_missing_fundamental(tape, 139)
+    assert select(tape, 144).pool["S03"].fundamental == Q(-1, 64)
+    assert_missing_fundamental(tape, 139)
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -328,6 +349,7 @@ def test_default_weekly_pools_use_matching_filings():
                 for metric in ("net_income", "assets")
             )
             assert assets == replace(income, metric="assets", period_start=None, value=assets.value)
+            assert income.form_type == ("10-K" if income.revision_no == 1 else "10-K/A")
             assert income.consolidation_scope == "consolidated" and assets.value > 0
             assert factors.fundamental == Q(income.value) / Q(assets.value)
             if sid == "S00" and income.revision_no == 2:
