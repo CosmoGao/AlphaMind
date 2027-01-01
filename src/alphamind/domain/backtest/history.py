@@ -97,6 +97,9 @@ def _convert(r: Row, currency: str, v: dict[str, Any]) -> Version | None:
             r["currency"],
             r.get("fiscal_period"),
             r.get("consolidation_scope"),
+            source_key=r.get("source_key"),
+            fiscal_year=r.get("fiscal_year"),
+            form_type=r.get("form_type"),
             **v,
         )
     if r.get("currency") not in (None, currency):

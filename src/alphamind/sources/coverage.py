@@ -24,6 +24,7 @@ from .contracts import (
     StrictModel,
     full_year,
     instant,
+    us_annual_form,
 )
 from .fees import Fee
 
@@ -103,7 +104,7 @@ def _annual(rows: list[Row], cutoff: datetime) -> bool:
             not form
             or not row.get("fiscal_year")
             or row.get("consolidation_scope") != "consolidated"
-            or (row["market"] == "US" and form != ("10-K" if row["revision_no"] == 1 else "10-K/A"))
+            or (row["market"] == "US" and form != us_annual_form(row["revision_no"]))
             or form.upper() in {"10-Q", "10-Q/A", "Q1", "Q2", "Q3", "Q4"}
         ):
             continue

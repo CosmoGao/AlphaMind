@@ -221,6 +221,11 @@ class FilingFields(StrictModel):
     sec_sub: Extension[SecIdentity] = None
 
 
+def us_annual_form(revision_no: int) -> str:
+    """美股年报首版与后续更正使用不同表单，标为 FY 不能替代表单核验。"""
+    return "10-K" if revision_no == 1 else "10-K/A"
+
+
 def full_year(start: date, end: date) -> bool:
     """原件起止均含当日，支持公历年度和按周结账的 52/53 周年度。"""
     february = start.year if start.month <= 2 else start.year + 1

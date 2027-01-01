@@ -162,6 +162,23 @@ def sample():
     return synthetic(start=DAY, end=date(2022, 9, 30), size=15)
 
 
+def amendment(sample, published_at, available_at):
+    values = {"net_income": D("-1.25"), "assets": D(80)}
+    return tuple(
+        replace(
+            f,
+            value=values[f.metric],
+            revision_no=2,
+            source_version="amended",
+            form_type="10-K/A",
+            published_at=published_at,
+            available_at=available_at,
+        )
+        for f in sample.facts
+        if f.issuer_id == "IS03"
+    )
+
+
 def test_common_pool_filter_before_revision_and_adv(sample):
     i = 140
     cutoff = sample.calendar[i].cutoff("US")
@@ -173,20 +190,171 @@ def test_common_pool_filter_before_revision_and_adv(sample):
     data = replace(
         sample,
         bars=sample.bars + (replace(base, revision_no=2, close=D(10), available_at=later),),
-        facts=sample.facts + (replace(income, revision_no=2, value=D(999), published_at=later),),
+        facts=sample.facts + amendment(sample, later, cutoff),
     )
     tape = Tape(data)
     assert select(tape, i) == select(Tape(sample), i)
     assert tape.quote("S03", i, cutoff) == base
     assert tape.quote("S03", i, later).close == 10
     assert tape.fundamental("IS03", base.day, cutoff) == Q(income.value) / 103
-    assert tape.fundamental("IS03", base.day, later) == Q(999, 103)
+    assert tape.fundamental("IS03", base.day, later) == Q(-1, 64)
     assert tape.adv_limit("S03", i) == 14100
     assert select(tape, 124).pool == {}
     decision = select(tape, i)
     assert len(decision.pool) == 12
     assert set(decision.excluded.values()) == {"liquidity"}
     assert all(set(decision.scores[g]) == decision.pool.keys() for g in GROUPS)
+
+
+def assert_missing_fundamental(tape, i):
+    frame = tape.frame(i)
+    assert tape.fundamental("IS03", frame.session.day, frame.cutoff) is None
+    decision = select(tape, i)
+    assert decision.excluded["S03"] == "missing_fundamental"
+    assert "S03" not in decision.pool
+    assert all("S03" not in decision.scores[g] for g in GROUPS)
+
+
+@pytest.mark.parametrize("late_metric", ["assets", "net_income"])
+def test_partial_amendment_excludes_until_both_visible(sample, late_metric):
+    friday, monday, following = (sample.calendar[i] for i in (139, 140, 144))
+    cutoff = friday.cutoff("US")
+    amended = tuple(
+        replace(f, available_at=monday.cutoff("US")) if f.metric == late_metric else f
+        for f in amendment(sample, cutoff, cutoff)
+    )
+    tape = Tape(replace(sample, facts=sample.facts + amended))
+    prior = select(Tape(sample), 134)
+    assert prior.pool["S03"].fundamental == Q(21, 103)
+    assert_missing_fundamental(tape, 139)
+    assert tape.fundamental("IS03", following.day, following.cutoff("US")) == Q(-1, 64)
+    recovered = select(tape, 144)
+    assert recovered.pool["S03"].fundamental == Q(-1, 64)
+    assert all("S03" in recovered.scores[g] for g in GROUPS)
+    assert select(tape, 134) == prior
+    assert_missing_fundamental(tape, 139)
+
+
+@pytest.mark.parametrize("form", ["10-Q", "10-K/A", None])
+def test_us_first_filing_requires_annual_form(sample, form):
+    facts = tuple(replace(f, form_type=form) if f.issuer_id == "IS03" else f for f in sample.facts)
+    assert_missing_fundamental(Tape(replace(sample, facts=facts)), 139)
+
+
+@pytest.mark.parametrize("form", ["10-Q/A", "10-K", None])
+def test_invalid_us_amendment_never_reuses_original(sample, form):
+    cutoff = sample.calendar[139].cutoff("US")
+    later = sample.calendar[144].cutoff("US")
+    invalid = tuple(replace(f, form_type=form) for f in amendment(sample, cutoff, cutoff))
+    corrected = tuple(
+        replace(f, revision_no=3, source_version="third") for f in amendment(sample, later, later)
+    )
+    tape = Tape(replace(sample, facts=sample.facts + invalid + corrected))
+    assert select(tape, 134).pool["S03"].fundamental == Q(21, 103)
+    assert_missing_fundamental(tape, 139)
+    assert select(tape, 144).pool["S03"].fundamental == Q(-1, 64)
+    assert_missing_fundamental(tape, 139)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"source_version": "other"},
+        {"revision_no": 2},
+        {"source_key": "other"},
+        {"fiscal_year": 2020},
+        {"form_type": "10-Q"},
+        {"form_type": None},
+        {"consolidation_scope": "standalone"},
+        {"period_start": date(2021, 1, 1)},
+    ],
+)
+def test_inconsistent_annual_pair_excludes_all_groups(sample, change):
+    facts = tuple(
+        replace(f, **change) if f.issuer_id == "IS03" and f.metric == "assets" else f
+        for f in sample.facts
+    )
+    assert_missing_fundamental(Tape(replace(sample, facts=facts)), 139)
+
+
+def test_incomplete_latest_year_does_not_fall_back(sample):
+    income = next(f for f in sample.facts if f.issuer_id == "IS03" and f.metric == "net_income")
+    newer = replace(
+        income,
+        period_start=date(2021, 7, 1),
+        period_end=date(2022, 6, 30),
+        fiscal_year=2022,
+        published_at=sample.calendar[139].cutoff("US"),
+        available_at=sample.calendar[139].cutoff("US"),
+    )
+    tape = Tape(replace(sample, facts=sample.facts + (newer,)))
+    assert select(tape, 134) == select(Tape(sample), 134)
+    assert_missing_fundamental(tape, 139)
+
+
+@pytest.mark.parametrize(
+    ("year", "days", "valid"),
+    [
+        (2021, 364, True),
+        (2021, 365, True),
+        (2020, 366, True),
+        (2021, 371, True),
+        (2021, 90, False),
+        (2020, 365, False),
+        (2021, 366, False),
+    ],
+)
+def test_full_fiscal_year_boundaries(sample, year, days, valid):
+    start = date(year, 1, 1)
+    facts = tuple(
+        replace(
+            f,
+            period_start=start if f.metric == "net_income" else None,
+            period_end=start + timedelta(days=days - 1),
+            fiscal_year=year,
+        )
+        for f in sample.facts
+        if f.issuer_id == "IS03"
+    )
+    tape = Tape(replace(sample, facts=facts))
+    day = tape.days[139]
+    assert tape.fundamental("IS03", day, tape.cutoffs[day]) == (Q(21, 103) if valid else None)
+
+
+def test_default_weekly_pools_use_matching_filings():
+    data = synthetic()
+    tape = Tape(data)
+    weeks = [i for i in tape.weeks if 2020 <= tape.days[i].year <= 2024]
+    assert len(weeks) == 261
+    corrections = 0
+    for i in weeks:
+        frame = tape.frame(i)
+        pool = select(tape, i).pool
+        assert "S00" in pool
+        for sid, factors in pool.items():
+            # 从生成器原始行独立选版，避免用被测配对逻辑验证自身。
+            visible = [
+                f
+                for f in data.facts
+                if f.issuer_id == frame.listings[sid].issuer_id
+                and f.period_end <= tape.days[i]
+                and f.fiscal_period == "FY"
+                and max(f.published_at, f.available_at) <= frame.cutoff
+            ]
+            income, assets = (
+                max(
+                    (f for f in visible if f.metric == metric),
+                    key=lambda f: (f.period_end, f.revision_no),
+                )
+                for metric in ("net_income", "assets")
+            )
+            assert assets == replace(income, metric="assets", period_start=None, value=assets.value)
+            assert income.form_type == ("10-K" if income.revision_no == 1 else "10-K/A")
+            assert income.consolidation_scope == "consolidated" and assets.value > 0
+            assert factors.fundamental == Q(income.value) / Q(assets.value)
+            if sid == "S00" and income.revision_no == 2:
+                corrections += 1
+    assert corrections == 197
 
 
 def test_missing_and_ineligible_filter_all_groups(sample):

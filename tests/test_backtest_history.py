@@ -81,7 +81,12 @@ def test_snapshot_reads(db, views):
                     security_type="common_stock", listing_date="2024-03-13", is_primary_listing=True
                 )
             for fact in item["facts"]:
-                fact.update(fiscal_period="FY", consolidation_scope="consolidated")
+                fact.update(
+                    fiscal_period="FY",
+                    consolidation_scope="consolidated",
+                    fiscal_year=2023,
+                    form_type="10-K",
+                )
             for bar in item["bars"]:
                 bar["open_tradable"] = True
             if item["industry"]:
@@ -93,6 +98,9 @@ def test_snapshot_reads(db, views):
     assert tape.frame(2).sectors["SYN-LISTING-US"] == "20"
     assert tape.frame(3).listings["SYN-OLD-US"].settled_terms
     assert data.bars and all(b.open_tradable for b in data.bars)
+    assert {(f.source_key, f.fiscal_year, f.form_type) for f in data.facts} == {
+        ("synthetic", 2023, "10-K")
+    }
     report = run(data)
     assert len(report["runs"]) == 8 and not report["verdict"]["valid"]
     assert all(r["unfilled_rate"] is None and not r["orders"] for r in report["runs"])

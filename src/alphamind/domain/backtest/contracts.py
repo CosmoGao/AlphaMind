@@ -127,6 +127,9 @@ class Fact(Version):
     currency: str
     fiscal_period: str | None
     consolidation_scope: str | None
+    source_key: str | None = None
+    fiscal_year: int | None = None
+    form_type: str | None = None
 
 
 @dataclass(frozen=True)
