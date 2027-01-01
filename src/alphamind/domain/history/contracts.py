@@ -1,5 +1,6 @@
 """市场日历、上市状态事件、行业和公司行动。所有区间按当地日期左闭右开。"""
 
+import re
 from typing import Literal, Self, get_args
 
 from pydantic import Field, model_validator
@@ -8,6 +9,7 @@ from alphamind.sources.common import SourceError
 from alphamind.sources.contracts import (
     CURRENCIES,
     HALF_DAY_CLOSE,
+    SEC_ACCESSION,
     ZONES,
     Amount,
     Day,
@@ -17,6 +19,7 @@ from alphamind.sources.contracts import (
     LocalGrant,
     Market,
     Record,
+    SecIdentity,
     StrictModel,
     Version,
 )
@@ -116,9 +119,17 @@ class Industry(SecurityEvent):
     valid_until: Day | None = None
     industry_code: Extension[Identifier] = None
     sector_code: Extension[Identifier] = None
+    sec_sub: Extension[SecIdentity] = None
 
     @model_validator(mode="after")
     def check_interval(self) -> Self:
+        if self.sec_sub and (
+            self.taxonomy != "SEC-SIC"
+            or not re.fullmatch(SEC_ACCESSION, self.source_version)
+            or not self.sec_sub.sic
+            or self.industry_code != self.sec_sub.sic
+        ):
+            raise SourceError("identity_conflict")
         if (
             self.taxonomy == "SEC-SIC"
             and self.industry_code is not None
@@ -213,6 +224,18 @@ class Envelope(StrictModel):
                 or row.published_at < prior.published_at
                 or row.available_at < prior.available_at
                 or row.effective_date != prior.effective_date
+                or (
+                    isinstance(row, SecurityEvent)
+                    and isinstance(prior, SecurityEvent)
+                    and row.issuer_id != prior.issuer_id
+                )
+                or (
+                    isinstance(row, Industry)
+                    and isinstance(prior, Industry)
+                    and row.sec_sub
+                    and prior.sec_sub
+                    and row.sec_sub.cik != prior.sec_sub.cik
+                )
                 or (
                     isinstance(row, Action)
                     and isinstance(prior, Action)

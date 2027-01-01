@@ -398,6 +398,8 @@ def test_fsds_cutoff_and_join(tmp_path):
         ("records", {"available_at": "2024-03-01T20:00:00Z"}, "invalid_time"),
         ("records", {"published_at": "2024-03-01T00:00:00Z"}, "invalid_time"),
         ("records", {"period_end": "2023-12-30"}, "invalid_period"),
+        ("records", {"period_start": "2023-12-30"}, "invalid_period"),
+        ("records", {"period_start": "2022-12-31"}, "invalid_period"),
         ("num", {"adsh": AMENDMENT}, "invalid_columns"),
         ("num", {"tag": "Assets", "qtrs": 0}, "duplicate_record"),
         ("num", {"qtrs": 1}, "invalid_period"),
@@ -658,3 +660,135 @@ def test_exit_after_audit_window_does_not_reclassify(tmp_path):
     assert "no_delisted_sample" in codes(result)
     assert count(result, "listing", "listed")["actual"] == 2
     assert count(result, "listing", "delisted")["actual"] == 0
+
+
+@pytest.mark.parametrize(
+    "indices,change,reason",
+    [
+        ([0], {"sic": "9876"}, "identity_conflict"),
+        ([1, 3], {"sic": "9876"}, "identity_conflict"),
+        ([0, 1, 2, 3], {"cik": "999"}, "identity_conflict"),
+        ([1], {"issuer_id": "SYN-OTHER"}, "invalid_revision"),
+        ([0], {"cik": "999"}, "invalid_revision"),
+    ],
+)
+def test_sub_identity_before_selection_and_atomic_import(tmp_path, db, indices, change, reason):
+    args = fixture(tmp_path)
+    industry = read(tmp_path / "industry")
+    for i in indices:
+        industry["records"][i].update(change)
+    write(tmp_path / "industry", industry)
+    assert reason in codes(audit(**args))
+    with pytest.raises(SourceError, match=reason):
+        import_local(db, args["ledger"])
+    assert db.scalar(select(HistoryRecord.id)) is None
+
+
+def test_sub_cross_batch_original_and_replay(tmp_path, db):
+    args = fixture(tmp_path)
+    files = read(args["ledger"])["files"]
+    prior = [item for item in files if item["file"] != "industry"]
+    extra = [item for item in files if item["file"] == "industry"]
+    write(args["ledger"], {"files": prior})
+    import_local(db, args["ledger"])
+    write(args["ledger"], {"files": extra})
+    rows = read(tmp_path / "industry")["records"]
+    # 财报和行业的最高版一致，冲突只发生在更正前的申报。
+    for row in rows[1::2]:
+        row["sic"] = "9999"
+    write(tmp_path / "industry", envelope("industry", rows, "sec_sic"))
+    with pytest.raises(SourceError, match="identity_conflict"):
+        import_local(db, args["ledger"])
+    for row in rows[1::2]:
+        row["sic"] = "0123"
+    write(tmp_path / "industry", envelope("industry", rows, "sec_sic"))
+    assert import_local(db, args["ledger"])[0]["inserted"] == 4
+    sid = freeze(db, "verified_real", "US", DAY, datetime(2024, 3, 18, 22, tzinfo=UTC))
+    original = read_snapshot(db, sid)
+    assert original["items"][0]["industry"]["sec_sub"] == {"cik": "0000000123", "sic": "1234"}
+    for row in rows:
+        row["cik"] = "0000000123"
+    write(tmp_path / "industry", envelope("industry", rows, "sec_sic"))
+    assert import_local(db, args["ledger"])[0]["duplicates"] == 4
+    for row in rows:
+        row["cik"] = "999"
+    write(tmp_path / "industry", envelope("industry", rows, "sec_sic"))
+    with pytest.raises(SourceError, match="version_conflict"):
+        import_local(db, args["ledger"])
+    assert read_snapshot(db, sid) == original
+
+
+def test_listing_prefix_counts_all_open_days(tmp_path):
+    args = fixture(tmp_path, full=True)
+    listings = read(tmp_path / "listing")
+    listings["records"][0]["effective_date"] = "2019-12-31"
+    write(tmp_path / "listing", listings)
+    bars = [
+        r
+        for r in read(tmp_path / "daily")["records"]
+        if r["security_id"] != "SYN-A" or r["trade_date"] >= "2019-12-31"
+    ]
+    write(tmp_path / "daily", envelope("daily", bars))
+    report = audit(**args)
+    assert "coverage_gap" in codes(report)
+    assert count(report, "listing", year=2019)["valid"] == 1
+    assert count(report, "industry", year=2019)["expected"] == 522
+    daily = count(report, "daily", year=2019)
+    assert (daily["actual"], daily["expected"], daily["missing_rate"]) == (262, 522, 260 / 522)
+
+
+def test_exit_evidence_required_on_effective_date(tmp_path, db):
+    args = fixture(tmp_path)
+    listings = read(tmp_path / "listing")
+    listings["records"][-1].update(evidence("2024-03-19"))
+    write(tmp_path / "listing", listings)
+    report = audit(**args)
+    assert "unavailable_exit" in codes(report)
+    assert count(report, "listing", "delisted")["valid"] == 0
+    import_local(db, args.pop("ledger"))
+    early = freeze(db, "verified_real", "US", DAY, datetime(2024, 3, 18, 22, tzinfo=UTC))
+    assert not read_snapshot(db, early)["delisted"]
+    late = freeze(db, "verified_real", "US", DAY, datetime(2024, 3, 20, 22, tzinfo=UTC))
+    assert audit(db=db, snapshot_id=late, **args)["coverage"] == report["coverage"]
+
+
+def test_settlement_revisions_use_only_frozen_predecessors(tmp_path, db):
+    args = fixture(tmp_path)
+    rows = read(tmp_path / "listing")["records"]
+    # 先有退出依据，到账前修订金额。到账后又补录延期，不能追溯放行。
+    rows.append(rows[-1] | evidence("2024-03-19", 2) | {"settlement_amount": "1"})
+    write(tmp_path / "listing", envelope("listing", rows))
+    import_local(db, args["ledger"])
+    cutoff = datetime(2024, 3, 22, 22, tzinfo=UTC)
+    first = freeze(db, "verified_real", "US", DAY, cutoff)
+    before = audit(db=db, snapshot_id=first, fees=args["fees"], controls=args["controls"])
+    assert count(before, "listing", "delisted")["valid"] == 1
+    assert before["predecessors_digest"] == audit(**args)["predecessors_digest"]
+    rows.append(
+        rows[-1] | evidence("2024-03-21", 3) | {"supersedes": "v2", "settlement_date": "2024-03-25"}
+    )
+    write(tmp_path / "listing", envelope("listing", rows))
+    assert "unavailable_settlement" in codes(audit(**args))
+    import_local(db, args.pop("ledger"))
+    after = freeze(db, "verified_real", "US", DAY, cutoff)
+    assert "unavailable_settlement" in codes(audit(db=db, snapshot_id=after, **args))
+    assert audit(db=db, snapshot_id=first, **args) == before
+
+
+@pytest.mark.parametrize("form,short", [("10-Q", False), ("10-K", True)])
+def test_standard_fy_requires_annual_form_and_duration(tmp_path, form, short):
+    args = fixture(tmp_path)
+    rows = []
+    for fact in read_for_storage(tmp_path / "fact", Grant(**grant("fact"))).records:
+        if fact.revision_no == 1:
+            row = fact.model_dump(
+                mode="json", exclude={"record_hash", "kind", "market", "source_key"}
+            )
+            row["form_type"] = form
+            if short and row["period_start"]:
+                row["period_start"] = "2023-10-01"
+            rows.append(row)
+    write(tmp_path / "fact", envelope("fact", rows))
+    report = audit(**args)
+    assert "missing_annual_pair" in codes(report)
+    assert count(report, "fact")["valid"] == 0

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from calendar import isleap
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
@@ -202,6 +203,19 @@ class Daily(Revision):
         return self
 
 
+class SecIdentity(StrictModel):
+    """标准化后的 SUB 身份。保留显式空 SIC，与没有 SUB 证据区分。"""
+
+    cik: str = Field(pattern=SEC_CIK)
+    sic: str | None = Field(pattern=r"^[0-9]{4}$")
+
+
+def full_year(start: date, end: date) -> bool:
+    """原件起止均含当日，支持公历年度和按周结账的 52/53 周年度。"""
+    february = start.year if start.month <= 2 else start.year + 1
+    return (end - start).days + 1 in (52 * 7, 53 * 7, 365 + isleap(february))
+
+
 class Fact(Revision):
     metric_code: Literal["revenue", "net_income", "operating_cash_flow", "liabilities", "assets"]
     period_start: Day | None
@@ -213,6 +227,7 @@ class Fact(Revision):
     form_type: Extension[Annotated[str, Field(pattern=r"^[A-Za-z0-9./_-]{1,32}$")]] = None
     consolidation_scope: Extension[Identifier] = None
     accepted_at: Extension[Instant] = None
+    sec_sub: Extension[SecIdentity] = None
 
     @property
     def key(self) -> tuple[object, ...]:
@@ -220,6 +235,12 @@ class Fact(Revision):
 
     @model_validator(mode="after")
     def check_period(self) -> Self:
+        if self.sec_sub and (
+            self.market != "US"
+            or not re.fullmatch(SEC_ACCESSION, self.source_version)
+            or self.source_symbol != self.sec_sub.cik
+        ):
+            raise SourceError("identity_conflict")
         if self.accepted_at and self.accepted_at >= self.published_at:
             raise SourceError("invalid_time")
         if self.form_type == "10-K/A" and self.revision_no == 1:

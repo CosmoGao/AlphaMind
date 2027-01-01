@@ -1,5 +1,6 @@
 """跨批去重与历史身份核验。导入方一次提交多份文件，冲突时回滚整个保存点。"""
 
+import re
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from datetime import date, datetime
@@ -196,24 +197,56 @@ def timeline(rows: Sequence[Row]) -> Iterable[tuple[str, dict[str, Row]]]:
         yield day, active
 
 
-def _sec_symbols(db: Session, dataset: Dataset) -> set[tuple[str, str]]:
-    # 布局不参与去重，标准版先到时同内容的 SEC 文件不会再落库。按历版的
-    # CIK 与申报编号组合识别，不能只看最新批次的布局或把普通代码当成 CIK。
+def validate_filings(rows: Iterable[Row]) -> set[tuple[str, str]]:
+    """按申报而非证券核对历版 SUB。一份申报可用于多个证券、指标和来源。"""
+    issuers: dict[str, str] = {}
+    owners: dict[str, str] = {}
+    ciks: dict[str, str] = {}
+    codes: dict[str, str | None] = {}
+    symbols = set()
+    for row in rows:
+        if row["kind"] not in ("fact", "industry") or row["market"] != "US":
+            continue
+        adsh = row["source_version"]
+        if not re.fullmatch(SEC_ACCESSION, adsh):
+            continue
+        sub = row.get("sec_sub")
+        issuer = row["issuer_id"]
+        if sub:
+            cik = sub["cik"]
+            if codes.setdefault(adsh, sub["sic"]) != sub["sic"]:
+                raise SourceError("identity_conflict")
+        elif row["kind"] == "fact" and re.fullmatch(SEC_CIK, row["source_symbol"]):
+            # M1 的标准布局和 sec_revenues 不含 SIC，仍按 CIK 核对归属。
+            cik = row["source_symbol"]
+        elif row.get("taxonomy") == "SEC-SIC":
+            cik = None
+            if (code := row.get("industry_code")) and codes.setdefault(adsh, code) != code:
+                raise SourceError("identity_conflict")
+        else:
+            continue
+        if issuers.setdefault(adsh, issuer) != issuer:
+            raise SourceError("identity_conflict")
+        if cik is None:
+            continue
+        if ciks.setdefault(adsh, cik) != cik or owners.setdefault(cik, issuer) != issuer:
+            raise SourceError("identity_conflict")
+        symbols.add((row["source_key"], cik))
+    return symbols
+
+
+def _filings(db: Session, dataset: Dataset) -> Iterable[Row]:
+    # 在同一导入保存点检查存量与新增申报，不能让更正版遮蔽原版冲突。
     r, b = HistoryRecord, HistoryBatch
-    symbol = r.payload["source_symbol"].as_string()
-    return set(
-        db.execute(
-            select(b.source_key, symbol)
-            .join_from(b, r)
-            .where(
-                b.data_class == dataset,
-                b.market == "US",
-                b.kind == "fact",
-                symbol.regexp_match(SEC_CIK),
-                r.payload["source_version"].as_string().regexp_match(SEC_ACCESSION),
-            )
-            .distinct()
-        ).tuples()
+    return db.scalars(
+        select(r.payload)
+        .join(b)
+        .where(
+            b.data_class == dataset,
+            b.market == "US",
+            b.kind.in_(("fact", "industry")),
+            r.payload["source_version"].as_string().regexp_match(SEC_ACCESSION),
+        )
     )
 
 
@@ -233,7 +266,7 @@ def _validate_facts(facts: list[Row], issuers: set[str], ciks: set[tuple[str, st
 
 def validate_market(db: Session, dataset: Dataset, market: str) -> None:
     """来源适配器验证单文件。此处验证跨文件、跨期、跨批关系。"""
-    ciks = _sec_symbols(db, dataset) if market == "US" else set()
+    ciks = validate_filings(_filings(db, dataset)) if market == "US" else set()
     validate_rows(records(db, dataset, market), ciks)
     _validate_listing_history(db, dataset, market)
 

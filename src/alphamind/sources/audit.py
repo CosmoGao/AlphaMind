@@ -3,6 +3,7 @@
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from itertools import chain
 from pathlib import Path
 
 from pydantic import Field, ValidationError
@@ -13,12 +14,12 @@ from alphamind.db.models import HistoryBatch
 from alphamind.domain.history.contracts import Access, Calendar, Dataset, Entry
 from alphamind.domain.history.ingest import Ledger, read_source
 from alphamind.domain.history.query import snapshot_evidence
-from alphamind.domain.history.store import Row, validate_rows
+from alphamind.domain.history.store import Row, records, validate_filings, validate_rows
 from alphamind.domain.pit import SnapshotConflict
 from alphamind.domain.synthetic import digest
 
 from .common import SourceError
-from .contracts import SEC_ACCESSION, SEC_CIK, Fact, StrictModel, instant
+from .contracts import SEC_ACCESSION, StrictModel, instant
 from .coverage import Control, measure
 from .fees import Fee, FeeFile, FeeGrant, freeze_fees
 from .files import read_object
@@ -37,12 +38,16 @@ class Controls(StrictModel):
     years: list[Control]
 
 
+CHAIN_KINDS = ("listing", "industry", "fact")
+
+
 @dataclass
 class Audit:
     grants: list[Row] = field(default_factory=list)
     reasons: list[Row] = field(default_factory=list)
     coverage: list[Row] = field(default_factory=list)
     rows: list[Row] = field(default_factory=list)
+    previous: list[Row] = field(default_factory=list)
     batches: int = 0
     snapshot_digest: str | None = None
     fees: tuple[Fee, ...] = ()
@@ -75,12 +80,15 @@ class Audit:
             "records_digest": digest(sorted(r["record_hash"] for r in self.rows))
             if self.rows
             else None,
+            "predecessors_digest": digest(sorted(r["record_hash"] for r in self.previous))
+            if self.previous
+            else None,
             "fee_digest": digest([f.model_dump(mode="json") for f in self.fees])
             if self.fees
             else None,
         }
 
-    def load_ledger(self, path: Path) -> set[tuple[str, str]]:
+    def load_ledger(self, path: Path) -> None:
         if path.is_dir():
             path = path / "ledger.json"
         ledger = Ledger.model_validate(read_object(path))
@@ -89,7 +97,6 @@ class Audit:
         # 按逻辑键、版本去重，保存全部历版的摘要以发现跨文件冲突。
         seen: dict[tuple[object, ...], str] = {}
         latest: dict[tuple[object, ...], Entry] = {}
-        ciks: set[tuple[str, str]] = set()
         batches = 0
         for source in sorted(ledger.files, key=lambda item: item.grant.kind != "calendar"):
             grant = source.grant
@@ -110,27 +117,32 @@ class Audit:
                         raise SourceError("version_conflict")
                     continue
                 seen[version] = row.record_hash
-                if (
-                    isinstance(row, Fact)
-                    and row.market == "US"
-                    and re.fullmatch(SEC_CIK, row.source_symbol)
-                    and re.fullmatch(SEC_ACCESSION, row.source_version)
-                ):
-                    ciks.add((row.source_key, row.source_symbol))
                 new = True
-                if key not in latest or latest[key].revision_no < row.revision_no:
+                prior = latest.get(key)
+                if prior is None or prior.revision_no < row.revision_no:
                     latest[key] = row
+                else:
+                    prior = row
+                if prior and prior.kind in CHAIN_KINDS:
+                    self.previous.append(prior.model_dump(mode="json"))
             batches += int(new)
         self.batches = batches
         self.rows = [r.model_dump(mode="json") for r in latest.values()]
-        return ciks
 
     def snapshot(self, db: Session, snapshot_id: int) -> Dataset:
         view, self.rows = snapshot_evidence(db, snapshot_id)
         self.snapshot_digest = view["snapshot_digest"]
         self.cutoff = instant(view["cutoff"])
         dataset: Dataset = view["data_class"]
+        # 只沿清单内的不可变前驱 ID 回溯，不按逻辑键重查当前库存。
+        current = [r for r in self.rows if r["kind"] in CHAIN_KINDS]
         ids = {r["batch_id"] for r in self.rows}
+        while parents := {r["supersedes_id"] for r in current if r["supersedes_id"]}:
+            current = records(db, dataset, view["market"], ids=list(parents))
+            if len(current) != len(parents):
+                raise SourceError("invalid_revision")
+            self.previous.extend(current)
+            ids.update(r["batch_id"] for r in current)
         for batch in db.scalars(
             select(HistoryBatch).where(HistoryBatch.id.in_(ids)).order_by(HistoryBatch.id)
         ):
@@ -170,14 +182,26 @@ def audit(
 ) -> Row:
     result = Audit()
     try:
-        ciks: set[tuple[str, str]] = set()
         dataset: Dataset = "verified_real"
         if ledger is not None and snapshot_id is None:
-            ciks = result.load_ledger(ledger)
+            result.load_ledger(ledger)
         elif snapshot_id is not None and db is not None and ledger is None:
             dataset = result.snapshot(db, snapshot_id)
         else:
             raise SourceError("missing_input")
+        ciks = validate_filings(chain(result.previous, result.rows))
+        if any(
+            not r.get("sec_sub")
+            and (
+                r.get("layout") == "sec_fsds"
+                or (
+                    r.get("taxonomy") == "SEC-SIC"
+                    and re.fullmatch(SEC_ACCESSION, r["source_version"])
+                )
+            )
+            for r in chain(result.previous, result.rows)
+        ):
+            result.reasons.append({"code": "missing_sec_identity", "market": "US"})
         markets = sorted({r["market"] for r in result.rows})
         if fees:
             result.read_fees(fees, dataset)
@@ -200,6 +224,11 @@ def audit(
                     [c for c in totals if c.market == market],
                     [g for g in result.grants if g["market"] == market],
                     result.reasons,
+                    [
+                        r
+                        for r in result.previous
+                        if r["market"] == market and r["kind"] == "listing"
+                    ],
                 )
             )
     except SnapshotConflict as exc:

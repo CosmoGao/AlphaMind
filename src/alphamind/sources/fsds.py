@@ -19,6 +19,7 @@ from .contracts import (
     Instant,
     StrictModel,
     Version,
+    full_year,
 )
 
 TAGS = {
@@ -60,7 +61,11 @@ class Submission(Version):
         if (self.form == "10-K") != (self.revision_no == 1):
             raise SourceError("invalid_revision")
         # period/ddate 是按月末取整的日期。只接纳已按原件核对、无需取整的子集。
-        if self.period != self.period_end or not self.period_start < self.period_end <= self.filed:
+        if (
+            self.period != self.period_end
+            or self.period_end > self.filed
+            or not full_year(self.period_start, self.period_end)
+        ):
             raise SourceError("invalid_period")
         if (
             self.accepted >= self.published_at
@@ -74,7 +79,9 @@ class Submission(Version):
         return self
 
     def evidence(self) -> dict[str, object]:
-        return self.model_dump(mode="json", include=set(Version.model_fields) | {"issuer_id"})
+        return self.model_dump(mode="json", include=set(Version.model_fields) | {"issuer_id"}) | {
+            "sec_sub": {"cik": self.cik.zfill(10), "sic": self.sic.zfill(4) if self.sic else None}
+        }
 
 
 class SicSubmission(Submission):
