@@ -294,3 +294,68 @@ class InvocationLog(Base):
     prompt_tokens: Mapped[int]
     completion_tokens: Mapped[int]
     created_at: Mapped[Created]
+
+
+class HistoryBatch(Base):
+    """已获本地研究、留存与展示授权的批次。仅保存权限位及证据编号。"""
+
+    __tablename__ = "history_batches"
+    __table_args__ = (
+        sa.CheckConstraint(MARKETS),
+        sa.CheckConstraint(
+            "(data_class = 'synthetic' AND source_key = 'synthetic') OR "
+            "(data_class = 'verified_real' AND source_key LIKE 'local-%')"
+        ),
+        sa.CheckConstraint("kind IN ('calendar','listing','industry','daily','fact','action')"),
+        sa.CheckConstraint(
+            """permissions @> '{"can_validate": true, "can_retain": true,
+                "can_display": true, "can_derive": true}'::jsonb"""
+        ),
+        sa.CheckConstraint("row_count > 0 AND inserted > 0 AND inserted <= row_count"),
+        sa.Index("ix_history_scope", "data_class", "market", "kind"),
+    )
+    market: Mapped[str]
+    data_class: Mapped[str]
+    source_key: Mapped[str]
+    kind: Mapped[str]
+    layout: Mapped[str]
+    permissions: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    batch_digest: Mapped[Digest] = mapped_column(unique=True)
+    row_count: Mapped[int]
+    inserted: Mapped[int]
+    created_at: Mapped[Created]
+
+
+class HistoryRecord(Base):
+    """时间与链独立索引。标准载荷保留十进制字符串、原始单位与证据。"""
+
+    __tablename__ = "history_records"
+    __table_args__ = (
+        sa.UniqueConstraint("logical_key", "revision_no"),
+        sa.CheckConstraint("published_at <= available_at AND published_at <= collected_at"),
+        sa.CheckConstraint(
+            "(revision_no = 1 AND supersedes_id IS NULL) OR "
+            "(revision_no > 1 AND supersedes_id IS NOT NULL)"
+        ),
+        sa.Index("ix_history_cutoff", "batch_id", "effective_date", "available_at"),
+    )
+    batch_id: Mapped[int] = mapped_column(sa.ForeignKey("history_batches.id"))
+    effective_date: Mapped[date]
+    published_at: Mapped[datetime]
+    available_at: Mapped[datetime]
+    collected_at: Mapped[datetime]
+    logical_key: Mapped[Digest]
+    record_hash: Mapped[Digest] = mapped_column(unique=True)
+    revision_no: Mapped[int]
+    supersedes_id: Mapped[int | None] = mapped_column(
+        sa.ForeignKey("history_records.id"), unique=True
+    )
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+
+
+class HistorySnapshot(Base):
+    __tablename__ = "history_snapshots"
+    __table_args__ = (sa.CheckConstraint("jsonb_typeof(record_ids) = 'array'"),)
+    snapshot_id: Mapped[int] = mapped_column(sa.ForeignKey("decision_snapshots.id"), unique=True)
+    trade_date: Mapped[date]
+    record_ids: Mapped[list[int]] = mapped_column(JSONB)

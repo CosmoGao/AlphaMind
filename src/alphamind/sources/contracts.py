@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
@@ -21,6 +22,8 @@ CURRENCIES = {"US": "USD", "HK": "HKD", "CN_A": "CNY"}
 # 常规日线的最早公开边界。港股收市竞价取随机收市窗口的末端。
 REGULAR_CLOSE = {"US": time(16), "HK": time(16, 10), "CN_A": time(15)}
 HALF_DAY_CLOSE = {"US": time(13), "HK": time(12, 10)}
+SEC_CIK = r"^[0-9]{10}$"
+SEC_ACCESSION = r"^[0-9]{10}-[0-9]{2}-[0-9]{6}$"
 
 
 def instant(value: object) -> datetime:
@@ -72,7 +75,7 @@ class Scope(StrictModel):
     kind: Kind
 
 
-class Grant(Scope):
+class Permissions(StrictModel):
     """由外部已复核的权限台账提供，文件没有声明权限的入口。"""
 
     evidence_id: Identifier
@@ -83,6 +86,10 @@ class Grant(Scope):
     can_derive: bool = False
     can_display: bool = False
     can_redistribute: bool = False
+
+
+class Grant(Permissions, Scope):
+    pass
 
 
 def _canonical(value: object) -> str:
@@ -97,10 +104,7 @@ def _canonical(value: object) -> str:
     raise TypeError("unsupported_value")
 
 
-class Revision(Scope):
-    issuer_id: Identifier
-    source_symbol: Identifier
-    currency: Literal["USD", "CNY", "HKD"]
+class Version(StrictModel):
     published_at: Instant
     available_at: Instant
     collected_at: Instant
@@ -128,6 +132,12 @@ class Revision(Scope):
         ):
             raise SourceError("invalid_time")
         return self
+
+
+class Revision(Version, Scope):
+    issuer_id: Identifier
+    source_symbol: Identifier
+    currency: Literal["USD", "CNY", "HKD"]
 
 
 class Daily(Revision):
@@ -178,10 +188,14 @@ class Fact(Revision):
 
 
 type Record = Daily | Fact
+type AcceptedHash = Callable[[Daily], str | None]
 
 
 def validate_records(
-    scope: Scope, records: tuple[Record, ...], half_days: frozenset[date]
+    scope: Scope,
+    records: tuple[Record, ...],
+    half_days: frozenset[date],
+    accepted_hash: AcceptedHash | None = None,
 ) -> tuple[Record, ...]:
     zone = ZoneInfo(ZONES[scope.market])
     owners: dict[str, str] = {}
@@ -215,7 +229,12 @@ def validate_records(
             if day in half_days:
                 close = HALF_DAY_CLOSE.get(scope.market, close)
             if published.time() < close:
-                raise SourceError("before_close")
+                # 日历更正后，只有已入库且内容未变的旧版可以随完整修订链重送。
+                prior_hash = accepted_hash(row) if accepted_hash else None
+                if prior_hash is None:
+                    raise SourceError("before_close")
+                if prior_hash != row.record_hash:
+                    raise SourceError("version_conflict")
         prior = previous.get(row.key)
         version = (*row.key, row.source_version)
         if version in seen or (prior and prior.revision_no == row.revision_no):
