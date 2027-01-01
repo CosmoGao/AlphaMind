@@ -9,7 +9,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 
 from alembic import command
-from alphamind.db.models import HistoryBatch, HistoryRecord
+from alphamind.db.models import HistoryBatch, HistoryRecord, HistorySnapshot
 from alphamind.domain.history import demo, query
 from alphamind.domain.history.ingest import import_local
 from alphamind.sources.common import SourceError
@@ -129,12 +129,25 @@ def test_market_local_cutoff(client, cutoff):
 
 @pytest.mark.parametrize("market", demo.MARKETS)
 def test_cutoff_at_market_midnight(client, market):
-    midnight = "2024-03-15T04:00:00Z" if market == "US" else "2024-03-14T16:00:00Z"
-    for path in ("/as-of", "/coverage"):
-        params = PARAMS | {"market": market, "cutoff": "2024-03-01T09:00"}
-        error = client.get(ROOT + path, params=params)
-        assert error.status_code == 409 and error.json()["code"] == "invalid_cutoff"
-        assert client.get(ROOT + path, params=params | {"cutoff": midnight}).status_code == 200
+    client.post(ROOT + "/demo").raise_for_status()
+    before, midnight = (
+        ("2024-03-15T03:59:59.999999Z", "2024-03-15T04:00:00Z")
+        if market == "US"
+        else ("2024-03-14T15:59:59.999999Z", "2024-03-14T16:00:00Z")
+    )
+    for path in ("/as-of", "/coverage", "/freeze"):
+        for cutoff in ("2024-03-01T09:00", before, midnight):
+            params = PARAMS | {"market": market, "cutoff": cutoff}
+            response = (
+                client.post(ROOT + path, json=params)
+                if path == "/freeze"
+                else client.get(ROOT + path, params=params)
+            )
+            assert response.headers["cache-control"] == "no-store"
+            if cutoff == midnight:
+                assert response.status_code == 200
+            else:
+                assert response.status_code == 409 and response.json()["code"] == "invalid_cutoff"
 
 
 def test_auth_and_dataset(client):
@@ -193,16 +206,46 @@ def write(path, value):
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
+def write_rows(path, batch, rows):
+    write(path, batch | {"row_count": len(rows), "records": rows})
+
+
+def market_files(root, market):
+    folder = root / market
+    folder.mkdir()
+    inputs, files = local_files(folder, market)
+    return inputs, [f | {"file": f"{market}/{f['file']}"} for f in files]
+
+
+def timestamps(stamp):
+    return {"published_at": stamp, "available_at": stamp, "collected_at": stamp}
+
+
+def revised(row, stamp, **changes):
+    version = row["revision_no"] + 1
+    return (
+        row
+        | timestamps(stamp)
+        | {
+            "revision_no": version,
+            "supersedes": row["source_version"],
+            "source_version": f"v{version}",
+            **changes,
+        }
+    )
+
+
 def assert_rejected(db, path, reason):
     def counts():
         return tuple(
             db.scalar(select(func.count()).select_from(table))
-            for table in (HistoryBatch, HistoryRecord)
+            for table in (HistoryBatch, HistoryRecord, HistorySnapshot)
         )
 
     before = counts()
     with pytest.raises(SourceError, match=reason):
         import_local(db, path)
+    db.expire_all()
     assert counts() == before
 
 
@@ -391,16 +434,8 @@ def test_replay_after_half_day_correction(db, tmp_path):
     frozen = query.read_snapshot(db, sid)
     assert main_item(frozen)["bar"]["close"] == "2.5"
 
-    revised = session | {
-        "session": "regular",
-        "revision_no": 2,
-        "source_version": "v2",
-        "supersedes": "v1",
-        "published_at": "2024-03-16T00:00:00Z",
-        "available_at": "2024-03-16T00:00:00Z",
-        "collected_at": "2024-03-16T00:00:00Z",
-    }
-    write(tmp_path / "revision", calendar | {"records": [session, revised], "row_count": 2})
+    regular = revised(session, "2024-03-16T00:00:00Z", session="regular")
+    write_rows(tmp_path / "revision", calendar, [session, regular])
     write(tmp_path / "update", {"files": [files[0] | {"file": "revision"}]})
     assert import_local(db, tmp_path / "update")[0]["inserted"] == 1
     later = query.parse_cutoff("HK", "2024-04-02T05:30")
@@ -429,6 +464,50 @@ def test_replay_after_half_day_correction(db, tmp_path):
     assert query.read_snapshot(db, sid) == frozen
 
 
+@pytest.mark.parametrize(
+    ("market", "first", "second", "early", "close"),
+    [("HK", "04:10", "05:00", "08:09", "08:10"), ("US", "17:00", "17:30", "19:59", "20:00")],
+)
+def test_replay_two_versions_at_revised_close(db, tmp_path, market, first, second, early, close):
+    inputs, _ = local_files(tmp_path, market)
+    ledger = tmp_path / "ledger"
+    calendar, daily = inputs["calendar"], inputs["daily"]
+    half = calendar["records"][2]
+    half["session"] = "half"
+    one, two = daily["records"]
+    one.update(timestamps(f"2024-03-15T{first}:00Z"))
+    two.update(timestamps(f"2024-03-15T{second}:00Z"))
+    write(tmp_path / "calendar", calendar)
+    write(tmp_path / "daily", daily)
+    import_local(db, ledger)
+    scope = ("verified_real", market, date(2024, 3, 15))
+    old = (*scope, query.parse_cutoff(market, "2024-03-15T22:00:00Z"))
+    sid = query.freeze(db, *old)
+    frozen = query.read_snapshot(db, sid)
+    assert main_item(frozen)["bar"]["revision_no"] == 2
+
+    regular = revised(half, "2024-03-16T00:00:00Z", session="regular")
+    write_rows(tmp_path / "calendar", calendar, [regular, half])
+    assert sum(r["inserted"] for r in import_local(db, ledger)) == 1
+    assert all(not r["inserted"] for r in import_local(db, ledger))
+    later = (*scope, query.parse_cutoff(market, "2024-03-17T08:00:00Z"))
+    assert main_item(query.as_of(db, *later))["bar"] is None
+    three = revised(two, "2024-03-16T01:00:00Z")
+    three["published_at"] = f"2024-03-15T{early}:00Z"
+    write_rows(tmp_path / "daily", daily, [three, two, one])
+    assert_rejected(db, ledger, "before_close")
+    three["published_at"] = f"2024-03-15T{close}:00Z"
+    write_rows(tmp_path / "daily", daily, [three, two, one])
+    assert sum(r["inserted"] for r in import_local(db, ledger)) == 1
+    assert main_item(query.as_of(db, *later))["bar"]["revision_no"] == 3
+    for index in (0, 1):
+        tampered = [one, two]
+        tampered[index] = tampered[index] | {"close": "2.2"}
+        write_rows(tmp_path / "daily", daily, tampered)
+        assert_rejected(db, ledger, "version_conflict")
+    assert query.read_snapshot(db, sid) == query.as_of(db, *old) == frozen
+
+
 @pytest.mark.parametrize("market", demo.MARKETS)
 @pytest.mark.parametrize("first", [None, "daily", "exit"])
 def test_last_trade_date_conflict(db, tmp_path, market, first):
@@ -447,6 +526,157 @@ def test_last_trade_date_conflict(db, tmp_path, market, first):
         write(tmp_path / "prior", {"files": [f for f in files if f["file"] != "daily"]})
         import_local(db, tmp_path / "prior")
     assert_rejected(db, ledger, "listing_conflict")
+
+
+@pytest.mark.parametrize("market", demo.MARKETS)
+@pytest.mark.parametrize(
+    "case", ["only_v1", "v1_then_fix", "daily_later", "exit_later", "no_relisting", "valid_chain"]
+)
+def test_historical_exit_versions(db, tmp_path, market, case):
+    inputs, files = local_files(tmp_path, market)
+    ledger = tmp_path / "ledger"
+    scope = ("verified_real", market)
+    if case == "exit_later":
+        import_local(db, ledger)
+        early = (*scope, date(2024, 3, 15), query.parse_cutoff(market, "2024-03-16T00:00:00Z"))
+        sid = query.freeze(db, *early)
+        frozen = query.read_snapshot(db, sid)
+        assert main_item(frozen)["bar"]["volume"] == 100
+
+    listing, calendar = inputs["listing"], inputs["calendar"]
+    active = listing["records"][1]
+    first = (
+        active
+        | timestamps("2024-03-17T01:00:00Z")
+        | {
+            "effective_date": "2024-03-18",
+            "state": "delisted",
+            "last_trade_date": "2024-03-15" if case == "valid_chain" else "2024-03-14",
+        }
+    )
+    events = listing["records"] + [first]
+    if case != "only_v1":
+        events.append(revised(first, "2024-04-01T01:00:00Z", last_trade_date="2024-03-15"))
+    if case != "no_relisting":
+        relist = {"effective_date": "2024-03-22"}
+        events.append(active | timestamps("2024-03-21T01:00:00Z") | relist)
+        write_rows(
+            tmp_path / "calendar", calendar, calendar["records"] + [calendar["records"][2] | relist]
+        )
+    write_rows(tmp_path / "listing", listing, events)
+    if case == "daily_later":
+        write(ledger, {"files": [f for f in files if f["file"] != "daily"]})
+        import_local(db, ledger)
+        write(ledger, {"files": [f for f in files if f["file"] == "daily"]})
+    if case != "valid_chain":
+        assert_rejected(db, ledger, "listing_conflict")
+        if case == "exit_later":
+            assert query.read_snapshot(db, sid) == query.as_of(db, *early) == frozen
+        return
+
+    import_local(db, ledger)
+    for cutoff, revision in (("2024-03-22T23:00:00Z", 1), ("2024-04-01T01:00:00Z", 2)):
+        args = (*scope, date(2024, 3, 22), query.parse_cutoff(market, cutoff))
+        snapshot = query.read_snapshot(db, query.freeze(db, *args))
+        assert snapshot == query.as_of(db, *args)
+        item = main_item(snapshot)
+        event = next(e for e in item["listing_history"] if e["state"] == "delisted")
+        assert event["revision_no"] == revision
+        assert item["bars"][0]["trade_date"] == event["last_trade_date"] == "2024-03-15"
+
+
+@pytest.mark.parametrize("market", demo.MARKETS)
+def test_exit_correction_exactly_when_bar_becomes_visible(db, tmp_path, market):
+    inputs, _ = local_files(tmp_path, market)
+    ledger = tmp_path / "ledger"
+    listing = inputs["listing"]
+    first = (
+        listing["records"][1]
+        | timestamps("2024-03-17T01:00:00Z")
+        | {"effective_date": "2024-03-18", "state": "delisted", "last_trade_date": "2024-03-14"}
+    )
+    cutoff = "2024-03-20T00:00:00Z"
+    fixed = revised(first, cutoff, last_trade_date="2024-03-15")
+    write_rows(tmp_path / "listing", listing, listing["records"] + [first, fixed])
+    daily = inputs["daily"]
+    bar = daily["records"][0]
+    bar["available_at"] = "2024-03-19T23:59:59.999999Z"
+    write(tmp_path / "daily", daily)
+    assert_rejected(db, ledger, "listing_conflict")
+    # 日线与更正恰好同时可用时，旧退市记录从未与日线同时可见。
+    bar["available_at"] = cutoff
+    write(tmp_path / "daily", daily)
+    import_local(db, ledger)
+    args = ("verified_real", market, date(2024, 3, 15))
+    before = query.parse_cutoff(market, "2024-03-19T23:59:59.999999Z")
+    assert main_item(query.as_of(db, *args, before))["bar"] is None
+    assert (
+        main_item(query.as_of(db, *args, query.parse_cutoff(market, cutoff)))["bar"]["volume"]
+        == 100
+    )
+
+
+@pytest.mark.parametrize("market", demo.MARKETS)
+@pytest.mark.parametrize("late", [True, False])
+def test_exit_revision_rolls_back_all_markets(db, tmp_path, market, late):
+    inputs, files = market_files(tmp_path, market)
+    other = "HK" if market == "US" else "US"
+    _, extra = market_files(tmp_path, other)
+    ledger = tmp_path / "ledger"
+    path = tmp_path / market / "listing"
+    listing = inputs["listing"]
+    first = listing["records"][1] | {
+        "effective_date": "2024-03-18",
+        "state": "delisted",
+        "last_trade_date": "2024-03-15",
+    }
+    if late:
+        write_rows(path, listing, listing["records"] + [first])
+        write(ledger, {"files": files})
+        import_local(db, ledger)
+        args = (
+            "verified_real",
+            market,
+            date(2024, 3, 15),
+            query.parse_cutoff(market, "2024-03-21T10:00"),
+        )
+        sid = query.freeze(db, *args)
+        frozen = query.read_snapshot(db, sid)
+    second = revised(first, "2024-03-20T01:00:00Z", last_trade_date="2024-03-14")
+    write_rows(path, listing, listing["records"] + [first, second])
+    write(ledger, {"files": extra + files})
+    assert_rejected(db, ledger, "listing_conflict")
+    if late:
+        assert query.read_snapshot(db, sid) == query.as_of(db, *args) == frozen
+    second["last_trade_date"] = "2024-03-15"
+    write_rows(path, listing, listing["records"] + [first, second])
+    assert {r["market"] for r in import_local(db, ledger) if r["inserted"]} == {market, other}
+    assert all(not r["inserted"] for r in import_local(db, ledger))
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [({"state": "suspended"}, "listing_conflict"), ({"ticker": "PEER"}, "ticker_conflict")],
+)
+def test_intermediate_listing_conflict(db, tmp_path, change, reason):
+    inputs, _ = local_files(tmp_path)
+    listing = inputs["listing"]
+    original = listing["records"][1]
+    intermediate = revised(original, "2024-03-20T00:00:00Z", **change)
+    correction = revised(
+        intermediate, "2024-03-21T00:00:00Z", state="active", ticker=original["ticker"]
+    )
+    # 更正先公布，直到可用时才取代矛盾的中间版。
+    correction["published_at"] = intermediate["published_at"]
+    rows = listing["records"] + [correction, intermediate]
+    write_rows(tmp_path / "listing", listing, rows)
+    assert_rejected(db, tmp_path / "ledger", reason)
+    # 两个版本同时可用时，中间版从未单独可见。
+    correction["available_at"] = intermediate["available_at"]
+    write_rows(tmp_path / "listing", listing, rows)
+    import_local(db, tmp_path / "ledger")
+    args = ("verified_real", "HK", date(2024, 3, 15), query.parse_cutoff("HK", "2024-03-20T08:00"))
+    assert main_item(query.as_of(db, *args))["listing"]["revision_no"] == 3
 
 
 @pytest.mark.parametrize("market", demo.MARKETS)
@@ -491,19 +721,38 @@ def test_delisting_visibility_and_ticker_reuse(db, tmp_path, market):
 
 def test_no_lookahead_for_code_and_classification(db, tmp_path):
     inputs, _ = local_files(tmp_path)
+    change = "2024-03-20T00:00:00Z"
     for kind in ("listing", "industry"):
-        inputs[kind]["records"][1].update(available_at="2024-03-20T00:00:00Z")
+        inputs[kind]["records"][1].update(available_at=change)
         write(tmp_path / kind, inputs[kind])
+    # 已有旧代码时，不能提前接纳使用新代码的日线。两者同时可见则合法。
+    assert_rejected(db, tmp_path / "ledger", "listing_conflict")
+    inputs["daily"]["records"][0]["available_at"] = change
+    write(tmp_path / "daily", inputs["daily"])
     import_local(db, tmp_path / "ledger")
     args = ("verified_real", "HK", date(2024, 3, 15))
     before = query.as_of(db, *args, query.parse_cutoff("HK", "2024-03-20T07:59"))
     assert main_item(before)["ticker"] == "FORMER"
     assert main_item(before)["industry"]["industry"] == "材料"
-    assert main_item(before)["bar"] is None and "unverified_daily" in before["gaps"]
+    assert main_item(before)["bar"] is None and "missing_daily" in main_item(before)["gaps"]
     after = query.as_of(db, *args, query.parse_cutoff("HK", "2024-03-20T08:00"))
     assert main_item(after)["ticker"] == "SYN-HK"
     assert main_item(after)["bar"]["source_symbol"] == "SYN-HK"
     assert main_item(after)["industry"]["industry"] == "制造"
+
+
+def test_bar_before_first_visible_listing(db, tmp_path):
+    inputs, _ = local_files(tmp_path)
+    for event in inputs["listing"]["records"][:2]:
+        event["available_at"] = "2024-03-20T00:00:00Z"
+    write(tmp_path / "listing", inputs["listing"])
+    import_local(db, tmp_path / "ledger")
+    args = ("verified_real", "HK", date(2024, 3, 15))
+    before = query.as_of(db, *args, query.parse_cutoff("HK", "2024-03-19T23:59:59Z"))
+    assert all(i["issuer_id"] != "SYN-ISSUER" for i in before["items"])
+    assert "unverified_daily" in before["gaps"]
+    after = query.as_of(db, *args, query.parse_cutoff("HK", "2024-03-20T00:00:00Z"))
+    assert main_item(after)["bar"]["source_symbol"] == "SYN-HK"
 
 
 def test_cross_batch_fact_owner(db, tmp_path):
@@ -538,6 +787,35 @@ def test_mixed_fact_layout_owner(db, tmp_path, sec_first, same_period):
     write(tmp_path / "fact", second)
     write(path, {"files": files[-1:]})
     assert_rejected(db, path, "identity_conflict")
+
+
+@pytest.mark.parametrize("sec_first", [True, False])
+@pytest.mark.parametrize("same_period", [True, False])
+def test_mixed_fact_layout_atomicity(db, tmp_path, sec_first, same_period):
+    inputs, us = market_files(tmp_path, "US")
+    _, other = market_files(tmp_path, "CN_A")
+    sec = projected("US", "fact")
+    write(tmp_path / "sec", sec)
+    standard = inputs["fact"]
+    fact = standard["records"][0] | {
+        "source_symbol": sec["records"][0]["fields"]["cik"],
+        "issuer_id": "SYN-PEER",
+        "source_version": "other",
+    }
+    if not same_period:
+        fact.update(period_start="2022-01-01", period_end="2022-12-31")
+    write_rows(tmp_path / "US/fact", standard, [fact])
+    reports = [us[-1], us[-1] | {"file": "sec"}]
+    if sec_first:
+        reports.reverse()
+    ledger = tmp_path / "ledger"
+    write(ledger, {"files": other + us[:-1] + reports})
+    assert_rejected(db, ledger, "identity_conflict")
+    if not same_period:
+        fact["issuer_id"] = "SYN-ISSUER"
+        write_rows(tmp_path / "US/fact", standard, [fact])
+        assert all(r["inserted"] for r in import_local(db, ledger))
+        assert all(not r["inserted"] for r in import_local(db, ledger))
 
 
 @pytest.mark.parametrize("sec", [True, False])

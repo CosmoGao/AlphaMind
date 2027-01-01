@@ -3,6 +3,8 @@
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from datetime import date, datetime
+from itertools import groupby
+from operator import attrgetter
 from typing import Any
 
 from sqlalchemy import ARRAY, Integer, any_, bindparam, case, func, select, text
@@ -244,22 +246,71 @@ def validate_market(db: Session, dataset: Dataset, market: str) -> None:
         if owners.get(r["security_id"]) != r["issuer_id"]:
             raise SourceError("identity_conflict")
     _validate_facts(db, dataset, market, by["fact"], set(owners.values()))
+    _validate_timeline(by["listing"], by["daily"], calendar)
+    _validate_listing_history(db, dataset, market)
+
+
+def _validate_listing_history(db: Session, dataset: Dataset, market: str) -> None:
+    """按可见时点重放所有版本，避免后来的更正掩盖曾经可见的冲突。"""
+    r, b = HistoryRecord, HistoryBatch
+    versions = (
+        select(r.logical_key, r.revision_no, r.published_at, r.available_at, r.payload)
+        .join(b)
+        .where(b.data_class == dataset, b.market == market, b.kind.in_(("listing", "daily")))
+        .order_by(r.available_at)
+    )
+    listings: dict[str, dict[str, Row]] = defaultdict(dict)
+    daily: dict[str, dict[str, Row]] = defaultdict(dict)
+    # 表约束保证公布时间不晚于可用时间。两个相邻可用时点之间的选版不会变。
+    for cutoff, changes in groupby(db.execute(versions), key=attrgetter("available_at")):
+        changed_listings: set[str] = set()
+        changed_bars: dict[str, dict[str, Row]] = defaultdict(dict)
+        # 同一时刻的记录共同生效，先按逻辑键选最高版，再检查整组。
+        for key, revision, published, _, row in changes:
+            if published > cutoff:
+                continue
+            security = row["security_id"]
+            is_listing = row["kind"] == "listing"
+            current = (listings if is_listing else daily)[security]
+            if key in current and current[key]["revision_no"] >= revision:
+                continue
+            current[key] = row
+            if is_listing:
+                changed_listings.add(security)
+            else:
+                changed_bars[security][key] = row
+
+        # 上市事件变化可能影响别的证券的代码占用，以及本证券已见的所有日线。
+        # 只有日线更新时，只需核对新增或修订的日线，避免逐日重扫全部行情。
+        for security in changed_listings:
+            changed_bars[security] = daily[security]
+        affected = changed_bars.keys() & listings.keys()
+        scope = listings.keys() if changed_listings else affected
+        _validate_timeline(
+            [event for s in scope for event in listings[s].values()],
+            [bar for s in affected for bar in changed_bars[s].values()],
+        )
+
+
+def _validate_timeline(
+    listings: list[Row], daily: list[Row], calendar: dict[str, str] | None = None
+) -> None:
     bars: dict[str, list[Row]] = defaultdict(list)
-    for bar in by["daily"]:
+    for bar in daily:
         bars[bar["trade_date"]].append(bar)
     exits: dict[str, list[Row]] = defaultdict(list)
-    for event in by["listing"]:
+    for event in listings:
         if event["state"] == "delisted":
             exits[event["effective_date"]].append(event)
     # 仅入库时用完整时间线核对每段上市期。更名、停复牌不重置最后一根日线。
     last_bar: dict[str, str] = {}
-    for day, active in timeline(by["listing"] + by["daily"]):
+    for day, active in timeline(listings + daily):
         for event in exits[day]:
             last = last_bar.pop(event["security_id"], None)
             if last is not None and last > event["last_trade_date"]:
                 raise SourceError("listing_conflict")
         for bar in bars[day]:
-            if calendar.get(day) not in ("regular", "half"):
+            if calendar is not None and calendar.get(day) not in ("regular", "half"):
                 raise SourceError("missing_session")
             listing = active.get(bar["security_id"])
             if (
