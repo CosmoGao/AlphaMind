@@ -6,10 +6,18 @@ from fractions import Fraction
 import pytest
 
 from alphamind.cli import status
+from alphamind.db.models import DecisionSnapshot
 from alphamind.domain.backtest import store, synthetic
+from alphamind.domain.backtest.contracts import GROUPS
 from alphamind.domain.backtest.replay import Blocked, Reference, Replay, check
+from alphamind.domain.history import query
 from alphamind.domain.history.contracts import FEEDS
+from alphamind.domain.history.ingest import import_local
+from alphamind.sources.audit import audit
 from alphamind.sources.common import SourceError
+from alphamind.sources.contracts import Grant
+from alphamind.sources.files import read_for_storage
+from tests.test_m15_sources import envelope, fixture, grant, read, write
 
 ROOT = "/api/v1/backtest"
 
@@ -165,10 +173,7 @@ def test_replay_frozen_references(db, client, monkeypatch, tmp_path):
     """用四日虚构台账验证接缝。仅替换全窗覆盖计数，不替换权限、快照、费表或引擎。"""
     from datetime import UTC, datetime
 
-    from alphamind.domain.history import query
-    from alphamind.domain.history.ingest import import_local
     from alphamind.sources import audit as source
-    from tests.test_m15_sources import fixture
 
     files = fixture(tmp_path)
     import_local(db, files["ledger"])
@@ -206,3 +211,83 @@ def test_replay_frozen_references(db, client, monkeypatch, tmp_path):
     assert client.get(ROOT + "?data_class=synthetic").json()["total"] == 0
     detail = client.get(ROOT + f"/{summary['id']}/decisions/2024-03-15").json()
     assert detail["evidence"]["snapshot"] == summary["snapshots"][2]
+
+
+def filing_files(root, delayed):
+    files = fixture(root, full=True)
+    for name in ("fees", "controls"):
+        files[name] = files[name].rename(root / f"{name}.json")
+    # 缩短虚构交易年，保留上市预热、逐年观察、两次申报、退市和到期窗口。
+    calendar = read(root / "calendar")
+    sessions = set()
+    for row in calendar["records"]:
+        day = date.fromisoformat(row["effective_date"])
+        if not (
+            (day.year == 2019 and day.month >= 7)
+            or (day.month == 12 and day.day >= 17)
+            or date(2024, 3, 1) <= day <= date(2024, 3, 22)
+            or day.year == 2025
+        ):
+            row["session"] = "closed"
+        if row["session"] == "regular":
+            sessions.add(row["effective_date"])
+    write(root / "calendar", calendar)
+    listings = read(root / "listing")
+    for row in listings["records"]:
+        row["exchange"] = "NYSE"
+    write(root / "listing", listings)
+    bars = [row for row in read(root / "daily")["records"] if row["trade_date"] in sessions]
+    for i, row in enumerate(bars):
+        row.update(volume=1_000_000, close=f"2.{i % 9}")
+    write(root / "daily", envelope("daily", bars))
+
+    # 将同一申报转成逐指标的标准布局，两组仅改变更正资产的可用时刻。
+    facts = []
+    for f in read_for_storage(root / "fact", Grant(**grant("fact"))).records:
+        row = f.model_dump(mode="json", exclude={"record_hash", "kind", "market", "source_key"})
+        if f.revision_no == 2 and f.metric_code == "assets":
+            row.update(value="80", collected_at="2024-03-11T14:30:00Z")
+            if delayed:
+                row["available_at"] = "2024-03-11T14:00:00Z"
+        facts.append(row)
+    write(root / "fact", envelope("fact", facts))
+    return files, sorted(sessions)
+
+
+@pytest.mark.parametrize("delayed", [False, True], ids=["paired", "assets_after_cutoff"])
+def test_replay_checks_filing_at_each_decision(db, client, tmp_path, monkeypatch, delayed):
+    files, sessions = filing_files(tmp_path, delayed)
+    monkeypatch.setenv("ALPHAMIND_BACKTEST_INPUTS", str(tmp_path))
+    import_local(db, files["ledger"])
+    assert not any(batch["inserted"] for batch in import_local(db, files["ledger"]))
+    refs = []
+    for day in sessions:
+        cutoff = query.parse_cutoff("US", day + "T18:00")
+        key = query.freeze(db, "verified_real", "US", date.fromisoformat(day), cutoff)
+        refs.append({"id": key, "snapshot_digest": db.get(DecisionSnapshot, key).snapshot_digest})
+
+    # 两组在末日都已齐备，年度审计通过仍须逐周核对。
+    frozen = audit(
+        db=db, snapshot_id=refs[-1]["id"], fees=files["fees"], controls=files["controls"]
+    )
+    assert frozen["eligible_for_real_experiment"]
+    assert frozen["coverage"] == audit(**files)["coverage"]
+    payload = {"market": "US", "snapshots": refs, "fee_digest": frozen["fee_digest"]}
+    response = client.post(ROOT + "/replay", json=payload)
+    assert response.status_code == 200
+    summary = response.json()
+    assert summary["is_valid"]
+    url = f"{ROOT}/{summary['id']}/decisions/"
+    prior = client.get(url + "2024-03-01").json()
+    friday = client.get(url + "2024-03-08").json()
+    securities = {"SYN-A", "SYN-B"}
+    for sid in securities:
+        assert Fraction(prior["pool"][sid]["fundamental"]) == Fraction(20, 401)
+    if delayed:
+        assert friday["pool"] == {}
+        assert friday["exclusions"] == dict.fromkeys(securities, "missing_fundamental")
+        assert all(friday["rankings"][g] == [] for g in GROUPS)
+    else:
+        for sid in securities:
+            assert Fraction(friday["pool"][sid]["fundamental"]) == Fraction(-1, 64)
+        assert all(dict(friday["rankings"][g]).keys() == securities for g in GROUPS)

@@ -9,7 +9,7 @@ from decimal import Decimal
 from fractions import Fraction
 from functools import cached_property
 
-from alphamind.sources.contracts import CURRENCIES
+from alphamind.sources.contracts import CURRENCIES, full_year
 
 from .contracts import Action, Bar, Fact, Fee, Industry, Inputs, Listing, Session, Side, Version
 
@@ -270,30 +270,35 @@ class Tape:
         return sum(b.volume for _, b in rows) // 2000 if len(rows) == 20 else 0
 
     def fundamental(self, issuer: str, day: date, cutoff: datetime) -> Fraction | None:
-        facts: dict[date, dict[str, Fact]] = defaultdict(dict)
+        facts: dict[date, list[Fact]] = defaultdict(list)
         for versions in self.by_issuer[issuer]:
             f = self.latest(versions, cutoff)
             if not f or f.period_end > day or f.fiscal_period != "FY":
                 continue
-            if f.metric in facts[f.period_end]:
-                return None
-            facts[f.period_end][f.metric] = f
+            facts[f.period_end].append(f)
         if not facts:
             return None
-        fy = facts[max(facts)]
+        # 先锁定最新可见财年，再核对两项各自的最新版。缺项、歧义或更正未齐均不回退。
+        latest = facts[max(facts)]
+        if len(latest) != 2:
+            return None
+        fy = {f.metric: f for f in latest}
         income, assets = fy.get("net_income"), fy.get("assets")
         if (
             not income
             or not assets
+            or income.source_version != assets.source_version
+            or income.revision_no != assets.revision_no
+            or income.source_key != assets.source_key
+            or income.fiscal_year != assets.fiscal_year
+            or income.form_type != assets.form_type
             or income.currency != assets.currency
             or assets.value <= 0
-            or (
-                income.consolidation_scope != "consolidated"
-                or assets.consolidation_scope != "consolidated"
-                or income.period_start is None
-                or assets.period_start is not None
-                or income.period_start >= income.period_end
-            )
+            or income.consolidation_scope != "consolidated"
+            or assets.consolidation_scope != "consolidated"
+            or income.period_start is None
+            or assets.period_start is not None
+            or not full_year(income.period_start, income.period_end)
         ):
             return None
         return Fraction(income.value) / Fraction(assets.value)

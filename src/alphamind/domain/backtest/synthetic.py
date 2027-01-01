@@ -111,21 +111,26 @@ def synthetic(
                 "USD",
                 "FY",
                 "consolidated",
+                source_key="synthetic",
+                fiscal_year=year,
+                form_type="10-K",
                 **version(disclosed),
             )
-            facts.extend(
-                [income, replace(income, metric="assets", period_start=None, value=D(100 + k))]
-            )
+            filings = [income]
             if k == 0:
-                facts.append(
+                filings.append(
                     replace(
                         income,
                         revision_no=2,
                         source_version="revision-2",
+                        form_type="10-K/A",
                         available_at=disclosed + timedelta(days=90),
                         value=D(-9),
                     )
                 )
+            for filing in filings:
+                facts.append(filing)
+                facts.append(replace(filing, metric="assets", period_start=None, value=D(100 + k)))
         for j, session in enumerate(sessions):
             if len(sessions) > event + 36 and (
                 (k == 2 and event <= j < event + 8) or (k == 4 and j >= event + 12)
