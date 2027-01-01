@@ -7,6 +7,83 @@ assert.match(host, /^127\.0\.0\.1:\d+$/);
 const root = "http://" + host;
 const output = process.env.ALPHAMIND_SCREENSHOTS;
 
+async function checkOrderRetry(page, key, ready, select) {
+  const snapshot = () => page.locator("#holdings, #arm, #orderPage, #fills").allInnerTexts();
+  const firstFill = () =>
+    page
+      .locator("#fills tbody tr")
+      .first()
+      .evaluate(({ cells }) => [0, 1, 6, 9, 10, 11, 12].map((i) => cells[i].textContent));
+  const initial = await snapshot();
+  assert.match(await page.innerText("#arm"), /纯价格 · 1x/);
+  assert.deepEqual(await firstFill(), [
+    "S09",
+    "2024-12-30",
+    "1065",
+    "42.8641",
+    "11.5148",
+    "5.2249",
+    "26.1245",
+  ]);
+
+  // 让真实的 2x 委托完成下载和解析，再暂停交付。此时取消网络请求也无法撤回结果。
+  await page.evaluate(() => {
+    const parse = Response.prototype.json;
+    const resume = Promise.withResolvers();
+    window.resumeOrders = resume.resolve;
+    Response.prototype.json = async function () {
+      const data = await parse.call(this);
+      if (
+        this.url.includes("/orders?") &&
+        new URL(this.url).searchParams.get("cost_multiplier") === "2"
+      ) {
+        Response.prototype.json = parse;
+        window.ordersPaused = true;
+        await resume.promise;
+      }
+      return data;
+    };
+  });
+  await page.route(
+    "**/holdings?*cost_multiplier=2*",
+    async (route) => {
+      await page.waitForFunction(() => window.ordersPaused);
+      await route.abort();
+    },
+    { times: 1 },
+  );
+  await page.selectOption("#cost", "2");
+  await page.locator("#retry").waitFor();
+  await key("#retry");
+  await ready();
+  assert.match(await page.innerText("#arm"), /纯价格 · 2x/);
+  assert.deepEqual(await firstFill(), [
+    "S09",
+    "2024-12-30",
+    "1034",
+    "83.2329",
+    "22.3592",
+    "10.1456",
+    "50.7280",
+  ]);
+  await select("#cost", "1");
+  assert.deepEqual(await snapshot(), initial);
+  await key("#orderPage button:last-child");
+  await ready();
+  assert.match(await page.innerText("#orderPage"), /2 \/ /);
+  const second = await snapshot();
+  await page.evaluate(() => {
+    window.resumeOrders();
+    delete window.resumeOrders;
+    delete window.ordersPaused;
+  });
+  assert.deepEqual(await snapshot(), second, "迟到的 2x 委托不能改写 1x 当前页和费用");
+  await key("#orderPage button:first-child");
+  await ready();
+  assert.deepEqual(await snapshot(), initial);
+  console.log("持仓中断、重试、切回 1x 并翻页后，迟到的 2x 委托已丢弃");
+}
+
 async function check(browser, width, height, colorScheme) {
   const page = await browser.newPage({ viewport: { width, height }, colorScheme, locale: "zh-CN" });
   const errors = [];
@@ -94,6 +171,7 @@ async function check(browser, width, height, colorScheme) {
   );
   await screen("overview", "#directory");
   await screen("metrics", "#compare");
+  if (width === 1366) await checkOrderRetry(page, key, ready, select);
   const previous = await el("#plots polyline").first().getAttribute("points");
   await select("#cost", "2");
   assert.notEqual(previous, await el("#plots polyline").first().getAttribute("points"));

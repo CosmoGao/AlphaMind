@@ -45,10 +45,17 @@ const root = "/api/v1/backtest";
 let auth = "",
   report,
   series,
-  busy = false;
+  pending = null;
 const cost = () => Number($("#cost").value);
-const group = () => $("#group").value;
-const arm = () => "?group=" + group() + "&cost_multiplier=" + cost();
+function selectedArm() {
+  const group = $("#group").value;
+  const multiplier = cost();
+  return {
+    multiplier,
+    label: names[group] + " · " + multiplier + "x",
+    query: "?group=" + group + "&cost_multiplier=" + multiplier,
+  };
+}
 const day = () => $("#day").value;
 const days = () => series.price_only;
 for (const g of groups) $("#group").add(new Option(names[g], g));
@@ -71,11 +78,14 @@ for (const code of [
 }
 
 async function api(path, method = "GET") {
+  const { signal } = pending;
   const response = await fetch(root + path, {
     method,
+    signal,
     cache: "no-store",
     headers: { Authorization: "Bearer " + auth },
   });
+  signal.throwIfAborted();
   if (response.status === 403) {
     auth = "";
     $("#login").hidden = false;
@@ -88,12 +98,14 @@ async function api(path, method = "GET") {
         ? "实验冲突或未通过准入，请检查数据证据。"
         : "请求失败，请核对日期和实验编号。",
     );
-  return response.json();
+  const data = await response.json();
+  signal.throwIfAborted();
+  return data;
 }
 function request(label, action) {
   return async () => {
-    if (busy) return;
-    busy = true;
+    if (pending) return;
+    pending = new AbortController();
     const focused = document.activeElement;
     $("#notice").className = "";
     $("#notice").textContent = label + "…";
@@ -104,6 +116,8 @@ function request(label, action) {
       await action();
       $("#notice").textContent = "";
     } catch (error) {
+      // 并行请求中任一失败，先让同一次操作的其余响应失效，再允许重试。
+      pending.abort();
       $("#notice").textContent =
         error instanceof TypeError ? "无法连接应用，请稍后重试。" : error.message;
       $("#notice").className = "bad";
@@ -111,7 +125,7 @@ function request(label, action) {
       $("#retry").hidden = !auth;
       $("#notice").scrollIntoView({ block: "center" });
     } finally {
-      busy = false;
+      pending = null;
       controls.forEach((e) => (e.disabled = false));
       if (series) updateDates();
       if (focused?.isConnected && focused !== document.body) focused.focus({ preventScroll: true });
@@ -369,22 +383,24 @@ function updateDates() {
   $("#next").disabled = day() >= days().at(-1).day;
 }
 async function ledger() {
-  const index = days().findIndex((r) => r.day === day());
+  const date = day();
+  const index = days().findIndex((r) => r.day === date);
   if (index < 0) {
     $("#daily").replaceChildren(node("p", "请选择本实验的交易日。"));
     $("#atDay").replaceChildren();
     $("#holdings").replaceChildren(node("p", "该日无账本。"));
     return;
   }
+  const arm = selectedArm();
   const points = groups.map((g) => series[g][index]);
   $("#daily").replaceChildren(
     table(
-      day() + " 逐日数据",
+      date + " 逐日数据",
       ["策略组", "净值", "回撤"],
       points.map((r, i) => [names[groups[i]], fmt(r.nav), pct(r.drawdown)]),
     ),
   );
-  const label = day() + " · " + cost() + "x 日度归因";
+  const label = date + " · " + arm.multiplier + "x 日度归因";
   $("#atDay").replaceChildren(
     node("h3", label),
     attribution(
@@ -393,10 +409,10 @@ async function ledger() {
     ),
     raw("查看当日精确归因", points),
   );
-  const h = await api("/" + report.id + "/holdings" + arm() + "&day=" + day());
+  const h = await api("/" + report.id + "/holdings" + arm.query + "&day=" + date);
   const box = $("#holdings");
   box.replaceChildren(
-    node("h3", day() + " · " + names[group()] + " · " + cost() + "x · " + report.config.currency),
+    node("h3", date + " · " + arm.label + " · " + report.config.currency),
     stats([
       ["可用现金", fmt(h.cash)],
       ["未交收卖款", fmt(h.unsettled_sales)],
@@ -444,12 +460,13 @@ async function ledger() {
   );
 }
 async function orders(page = 1) {
-  $("#arm").textContent = names[group()] + " · " + cost() + "x";
-  let path = "/" + report.id + "/orders" + arm() + "&page_size=12&page=" + page;
+  const arm = selectedArm();
+  let path = "/" + report.id + "/orders" + arm.query + "&page_size=12&page=" + page;
   if ($("#reason").value) path += "&reason=" + $("#reason").value;
   if ($("#status").value) path += "&status=" + $("#status").value;
   if ($("#orderDay").value) path += "&day=" + $("#orderDay").value;
   const data = await api(path);
+  $("#arm").textContent = arm.label;
   paging("#orderPage", data, orders);
   const states = { filled: "全部成交", partial: "部分成交", rejected: "拒单" };
   const box = $("#fills");
@@ -489,7 +506,9 @@ async function orders(page = 1) {
           f.unfilled,
           fmt(f.price),
           fmt(c.total_cost, 4),
-          ...[c.commission, c.taxes_and_fees, c.slippage].map((v) => fmt(number(v) * cost(), 4)),
+          ...[c.commission, c.taxes_and_fees, c.slippage].map((v) =>
+            fmt(number(v) * arm.multiplier, 4),
+          ),
         ];
       }),
     ),
@@ -671,6 +690,7 @@ for (const link of document.querySelectorAll("nav a"))
     link.setAttribute("aria-current", "location");
   };
 window.addEventListener("pagehide", () => {
+  pending?.abort();
   auth = "";
 });
 window.addEventListener("pageshow", (event) => {
