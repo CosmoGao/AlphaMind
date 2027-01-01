@@ -51,7 +51,7 @@ docker compose run --rm --no-deps -v "$APPROVED_INPUT:/input:ro" app \
 
 - 逐项检查 `verified_real`、`local-` 来源以及校验、留存、派生、展示四项权限。缺任一项时在读取输入前拒绝整组。自动访问和再分发权独立，默认关闭。本入口不提供网络获取和外部分发。实源和合成记录按分级、市场分区查询，探针结果没有导入入口。
 - 每次 1 至 100 份文件，每份 1 至 10,000 行、最多 8 MiB。单一事务、咨询锁 `1003`。日历先行，其余文件在同一事务内交叉核对，先前已导入的主数据可复用。成功按文件返回市场、类型、新增及重复行数。仅含重复项的重试不新增批次。错误退出码 1，仅输出分类。排除错误后可整组重试。
-- 所有文件沿用[标准信封、标识、收市约束和时间格式](source-contract.md)。行情 `daily`、财报 `fact` 直接经 `read_for_storage`，支持标准布局和六种选列。其余四类使用 `layout=standard`。这四类每行必填 `effective_date`、`published_at`、`available_at`、`collected_at`、`evidence_id`、`revision_no`、`source_version`、`supersedes`。除日历外还需 `security_id` 和 `issuer_id`。合成字段示例见 `src/alphamind/domain/history/demo.py` 的 `references` 和 `tests/test_history.py` 的 `local_files`。
+- 所有文件沿用[标准信封、标识、收市约束和时间格式](source-contract.md)。行情 `daily`、财报 `fact` 直接经 `read_for_storage`，支持标准布局、六种 M1 选列及下文 SEC 年报布局。其余四类默认使用 `layout=standard`，行业还可用 `sec_sic`。这四类每行必填 `effective_date`、`published_at`、`available_at`、`collected_at`、`evidence_id`、`revision_no`、`source_version`（`sec_sic` 用 `adsh` 代替）、`supersedes`。除日历外还需 `security_id` 和 `issuer_id`。合成字段示例见 `src/alphamind/domain/history/demo.py` 的 `references` 和 `tests/test_history.py` 的 `local_files`。
 
 | 类型 | 补充字段与解释 |
 | --- | --- |
@@ -94,6 +94,71 @@ for security in snapshot["items"]:
 ```
 
 读取接口接收 SQLAlchemy 会话及 `decision_snapshots.id`。`history-v1` 提供 `sessions`、`coverage`、`batches`、`delisted`、`gaps` 与完整 `items`。每项含 `listing_history`、`listing`、`industry`、当日 `bar`、历史 `bars`、`facts` 和 `actions`。十进制值以字符串保真，日线未复权，报告金额以报告币种主单位计。记录含批次、来源、证据、版号、前版 ID、三个时间和记录摘要。行业及代码筛选只改变列表。冻结在同一事务内保存所选记录 ID，回读校验编号清单、成分数和摘要。摘要按契约版本、分级、市场、交易日、UTC 截止点及逻辑键排序的版本摘要计算，独立于自增编号和拆批方式。
+
+## 离线覆盖审计
+
+**三地实际可用批次仍为零。** 先核对[增量来源与权限](data-coverage.md#m15-增量核验与准入)，再按[扩展契约](source-contract.md#m15-本地布局)准备材料。US 优先用 `sec_fsds` 按 `adsh` 关联 SUB 和 NUM 的 `10-K` 与 `10-K/A`，提取年度净利润和期末总资产，`sec_sic` 从同期 SUB 取行业。接收时间不能充当公开或可用时刻。Massive 名册、日线的可达窗口各自核实，EODHD 退市清算另补证，Norgate 的 Windows 更新器和个人许可不满足当前单机要求。CN_A 具备更完整授权时替补，HK 保留比较。`probe_only`、`synthetic` 和 `pending_authorization` 都不得当成 `verified_real`。
+
+### 运行与回读
+
+`LEDGER` 是历史导入台账文件，审计也可传含 `ledger.json` 的目录。`FEE_LEDGER` 和 `CONTROLS` 分别指向独立费表台账、年度核对数文件。三者在仓库和镜像上下文之外。先做文件预检。导入和冻结仍由具备相应授权的管理员独立操作。下列命令不会采集、调用模型或执行交易。
+
+```bash
+uv run --locked python -m alphamind.sources audit --ledger "$LEDGER" \
+  --fees "$FEE_LEDGER" --controls "$CONTROLS"
+uv run --locked alphamind history-import --ledger "$LEDGER"
+```
+
+通过上节 `POST /freeze` 或在管理员数据库会话内调用下列函数。传入市场当地交易日 `day` 和显式带时区的 `cutoff`，按每个决策时点分别冻结。再次提交同一台账新增 0 行，重复冻结返回原编号。更正须携带完整链，重读原编号不变。
+
+```python
+from alphamind.domain.history.query import freeze, read_snapshot
+from alphamind.sources.audit import audit
+
+snapshot_id = freeze(db, "verified_real", market, day, cutoff)
+snapshot = read_snapshot(db, snapshot_id)
+report = audit(db=db, snapshot_id=snapshot_id, fees=fee_ledger_path, controls=controls_path)
+assert report["snapshot_digest"] == snapshot["snapshot_digest"]
+if not report["eligible_for_real_experiment"]:
+    raise RuntimeError(report["blocking_reasons"])
+```
+
+提交冻结事务后也可在本机使用应用数据库配置，通过只读事务审计。
+
+```bash
+uv run --locked python -m alphamind.sources audit --snapshot "$SNAPSHOT_ID" \
+  --fees "$FEE_LEDGER" --controls "$CONTROLS"
+uv run --locked pytest -q tests/test_m15_sources.py
+```
+
+文件检查按台账内完整链取最高版，不补查已有库存。快照检查只读冻结清单，校验原摘要并取对应批次授权，包含当日成分列表以外的退市证券历史。只纳入快照截止前已可用的费表行。`records_digest` 按选中记录摘要排序后计算，便于比较相同输入的文件与快照。`fee_digest` 单独固定，历史库仍为六类记录，不新增迁移或改写 `history-v1`。权限原件、实际覆盖的真实性和授权存续需另核，变更后先停止相关使用。
+
+### 样本分母与阻断规则
+
+年度核对数由管理员从独立核对的名册和公司行动目录取得。每个市场、当地年份、分层各一项。仅示意结构，示例数字均为虚构。
+
+```json
+{"years":[
+  {"market":"US","year":2024,"stratum":"listed","securities":1,"actions":2,"evidence_id":"test-index"},
+  {"market":"US","year":2024,"stratum":"delisted","securities":1,"actions":0,"evidence_id":"test-index"}
+]}
+```
+
+分层按该证券当年是否出现退市生效事件区分，退出年之前归在市，退出当年含退出前交易历史。分层只用于审计。`coverage` 每年两层各七行，`start/end` 为实际覆盖的首末样本日，`expected/actual/valid` 分别为应有、实有、有效数。`missing_rate` 是缺行数除以应有数，分母为零返回 null。无效行另由实有和有效之差识别，多报同样阻断。`permissions` 列出对应市场及类别的来源、分级、证据号、校验和五项使用权，`control_id` 为外部核对依据。
+
+| 类别 | 样本单位及有效条件 |
+|---|---|
+| `calendar` | 由日历与行情首末日界定的每个自然日，休市也须有证据，开盘前须可用，开市日另核交收周期 |
+| `fee` | 每开市日买卖各一项，开盘可用且与当日交收一致。日历和费表在两层分别列示，不跨层相加 |
+| `listing` | 每年每证券一次，含停牌和退出。核属性、主上市标记、上市日及有依据的退出清算金额、币种、到账日 |
+| `daily` | 每开市日每正常上市证券一条，有停牌记录则从分母排除。核原始价格、整股量和明确的开盘可成交标记。缺行不补价 |
+| `industry` | 每开市日每上市证券含停牌，核当时仍有效的行业与两级代码 |
+| `fact` | 每证券年末或年内最后在市观察日，按发行人核当年或前一年期末、届时已可用的最近合并财年，同版同币净利润与正资产必须配对。该日计为覆盖日 |
+| `action` | 每个除权日事件一次，不重复计修订。核生效、当地开盘时可用、到账与本币。分红和拆股共用年度行动目录核对 |
+
+缺核对数时，名册和行动暂以观测数量作下界并返回 `unverified_population`，不能据此认定覆盖完整。股票池、行业、年报和日线以对应收市后两小时为观察边界。已选版本晚到时保守记无效，汇总不能代替各决策点先筛公开与可用再选版。若后续修订遮蔽旧版，须回放早期冻结清单核查，不能用终点快照倒推当期交易。
+
+审计只输出 JSON 汇总。退出码 0 表示当前审计通过，1 表示阻断，2 表示命令参数错误。无输入执行 `uv run --locked python -m alphamind.sources audit` 明示 `verified_real_batches=0` 和 `no_verified_real_batches`。文件和快照不可混用。任一来源非真实分级、缺校验/留存/派生/展示权、时点不合格、缺退市样本或结算、费表不齐、年度指标不配对、历史行业缺口或核对数不符均阻断。窗口须覆盖 2019 年起的预热、2020–2024 各年和其后至少 40 个当地开市日，短样例返回 `incomplete_experiment_window`。调用方仅可在 `eligible_for_real_experiment=true` 且批次、时点及摘要与拟用输入一致时进入实证。合成测试中的授权替身仅验证分支，不证明实际许可或业绩。
 
 ## 迁移与验证
 

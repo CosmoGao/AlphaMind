@@ -249,6 +249,11 @@ def freeze(
 
 def read_snapshot(db: Session, snapshot_id: int) -> dict[str, Any]:
     """只按冻结清单重组，返回含证据、币种、修订和缺口的全市场视图。"""
+    return snapshot_evidence(db, snapshot_id)[0]
+
+
+def snapshot_evidence(db: Session, snapshot_id: int) -> tuple[Row, list[Row]]:
+    """审计也需清单内已退市证券的历版状态、行业和日线，不能只遍历当日成分。"""
     snapshot = db.get(DecisionSnapshot, snapshot_id)
     manifest = db.scalar(select(HistorySnapshot).filter_by(snapshot_id=snapshot_id))
     if not snapshot or snapshot.universe_definition_version != VERSION or not manifest:
@@ -264,4 +269,4 @@ def read_snapshot(db: Session, snapshot_id: int) -> dict[str, Any]:
         or len(result["items"]) != snapshot.item_count
     ):
         raise SnapshotConflict("digest_mismatch", "冻结记录校验失败，请核查历史库。")
-    return result
+    return result, rows

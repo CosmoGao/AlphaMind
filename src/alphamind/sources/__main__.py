@@ -29,7 +29,7 @@ def _offline(args: list[str]) -> None:
     parser.add_argument("--sample", action="store_true", help="仅输出内置合成 JSON")
     parser.add_argument("--file", type=Path, help="仅校验本地文件，默认只接受 synthetic")
     parser.add_argument("--authorized-source", help="已获校验授权的本地来源标识 local-…")
-    parser.epilog = "联网语法仅限 --live fdic 或 --live alpha-daily，不能与其他选项组合。"
+    parser.epilog = "离线覆盖审计见 audit --help。联网语法仅限 --live fdic 或 --live alpha-daily。"
     options = parser.parse_args(args)
     if (options.file or options.sample) and not (options.market and options.kind):
         raise SourceError("invalid_arguments")
@@ -58,8 +58,44 @@ def _offline(args: list[str]) -> None:
                 print(json.dumps(summary(synthetic_batch(market, kind), cutoff)))
 
 
+def _audit(args: list[str]) -> int:
+    from sqlalchemy import text
+    from sqlalchemy.exc import SQLAlchemyError
+    from sqlalchemy.orm import Session
+
+    from alphamind.config import engine
+
+    from .audit import Audit, audit
+
+    parser = _Parser(prog="python -m alphamind.sources audit", allow_abbrev=False)
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--ledger", type=Path, help="本地导入台账或含 ledger.json 的目录")
+    inputs.add_argument("--snapshot", type=int, help="只读核验 history-v1 快照编号")
+    parser.add_argument("--fees", type=Path, help="独立 fee-v1 授权台账")
+    parser.add_argument("--controls", type=Path, help="独立年度名册与公司行动应有数量")
+    options = parser.parse_args(args)
+    if options.snapshot is not None:
+        try:
+            with Session(engine()) as db, db.begin():
+                db.execute(text("SET TRANSACTION READ ONLY"))
+                report = audit(
+                    db=db,
+                    snapshot_id=options.snapshot,
+                    fees=options.fees,
+                    controls=options.controls,
+                )
+        except (SQLAlchemyError, ValidationError):
+            report = Audit(reasons=[{"code": "database_error"}]).report()
+    else:
+        report = audit(ledger=options.ledger, fees=options.fees, controls=options.controls)
+    print(json.dumps(report, sort_keys=True))
+    return 0 if report["eligible_for_real_experiment"] else 1
+
+
 def main(args: list[str]) -> int:
     try:
+        if args[:1] == ["audit"]:
+            return _audit(args[1:])
         if args in (["--live", "fdic"], ["--live", "alpha-daily"]):
             print(
                 json.dumps(

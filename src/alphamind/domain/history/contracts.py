@@ -11,14 +11,16 @@ from alphamind.sources.contracts import (
     ZONES,
     Amount,
     Day,
+    Extension,
     Identifier,
     Kind,
+    LocalGrant,
     Market,
-    Permissions,
     Record,
     StrictModel,
     Version,
 )
+from alphamind.sources.fsds import SicSubmission
 
 type Dataset = Literal["synthetic", "verified_real"]
 type ReferenceKind = Literal["calendar", "listing", "industry", "action"]
@@ -26,26 +28,8 @@ type Feed = Kind | ReferenceKind
 FEEDS = (*get_args(ReferenceKind.__value__), *get_args(Kind.__value__))
 
 
-class Access(Permissions):
-    source_key: Identifier
-    market: Market
+class Access(LocalGrant):
     kind: Feed
-
-    def check(self, dataset: Dataset) -> None:
-        allowed = (
-            self.source_key == "synthetic"
-            if dataset == "synthetic"
-            else self.source_key.startswith("local-") and len(self.source_key) > 6
-        )
-        if not (
-            allowed
-            and self.data_class == dataset
-            and self.can_validate
-            and self.can_retain
-            and self.can_display
-            and self.can_derive
-        ):
-            raise SourceError("permission_denied")
 
 
 class Reference(Version):
@@ -57,6 +41,7 @@ class Reference(Version):
 class Calendar(Reference):
     kind: Literal["calendar"]
     session: Literal["regular", "half", "closed"]
+    settlement_days: Extension[int] = None
 
     @property
     def key(self) -> tuple[object, ...]:
@@ -64,6 +49,8 @@ class Calendar(Reference):
 
     @model_validator(mode="after")
     def check_session(self) -> Self:
+        if self.settlement_days is not None and self.settlement_days < 0:
+            raise SourceError("invalid_calendar")
         if self.session == "half" and self.market not in HALF_DAY_CLOSE:
             raise SourceError("invalid_calendar")
         return self
@@ -88,9 +75,19 @@ class Listing(SecurityEvent):
     last_trade_date: Day | None = None
     settlement_date: Day | None = None
     successor_id: Identifier | None = None
+    security_type: Extension[
+        Literal["common_stock", "etf", "fund", "preferred", "adr", "other"]
+    ] = None
+    is_primary_listing: Extension[bool] = None
+    listing_date: Extension[Day] = None
+    settlement_amount: Extension[Amount] = None
+    settlement_currency: Extension[Literal["USD", "CNY", "HKD"]] = None
+    delisting_reason: Extension[Identifier] = None
 
     @model_validator(mode="after")
     def check_listing(self) -> Self:
+        if self.listing_date and self.listing_date > self.effective_date:
+            raise SourceError("invalid_listing")
         if self.currency != CURRENCIES[self.market]:
             raise SourceError("market_mismatch")
         if self.state == "delisted":
@@ -98,7 +95,16 @@ class Listing(SecurityEvent):
                 raise SourceError("invalid_delisting")
             if self.settlement_date and self.settlement_date < self.last_trade_date:
                 raise SourceError("invalid_delisting")
-        elif self.last_trade_date or self.settlement_date or self.successor_id:
+            if self.settlement_amount is not None and self.settlement_amount < 0:
+                raise SourceError("invalid_delisting")
+        elif (
+            self.last_trade_date
+            or self.settlement_date
+            or self.successor_id
+            or self.settlement_amount is not None
+            or self.settlement_currency
+            or self.delisting_reason
+        ):
             raise SourceError("invalid_listing")
         return self
 
@@ -108,9 +114,22 @@ class Industry(SecurityEvent):
     taxonomy: Identifier
     industry: str | None = Field(pattern=r"^[\w .&/()-]{1,80}$")
     valid_until: Day | None = None
+    industry_code: Extension[Identifier] = None
+    sector_code: Extension[Identifier] = None
 
     @model_validator(mode="after")
     def check_interval(self) -> Self:
+        if (
+            self.taxonomy == "SEC-SIC"
+            and self.industry_code is not None
+            and (
+                self.market != "US"
+                or len(self.industry_code) != 4
+                or not self.industry_code.isdecimal()
+                or self.sector_code != self.industry_code[:2]
+            )
+        ):
+            raise SourceError("invalid_industry")
         if (self.valid_until and self.valid_until <= self.effective_date) or (
             self.industry is not None and not self.industry.strip()
         ):
@@ -155,7 +174,7 @@ class Envelope(StrictModel):
     market: Market
     timezone: str
     kind: ReferenceKind
-    layout: Literal["standard"]
+    layout: Literal["standard", "sec_sic"]
     row_count: int = Field(ge=1, le=10000)
     records: list[dict[str, object]]
 
@@ -174,6 +193,10 @@ class Envelope(StrictModel):
         model = models[self.kind]
         rows: list[Event] = []
         for raw in self.records:
+            if self.layout == "sec_sic":
+                if self.market != "US" or self.kind != "industry":
+                    raise SourceError("market_mismatch")
+                raw = SicSubmission.model_validate(raw).industry()
             if raw.keys() & scope.keys():
                 raise SourceError("invalid_columns")
             rows.append(model.model_validate(scope | raw))
@@ -193,7 +216,7 @@ class Envelope(StrictModel):
                 or (
                     isinstance(row, Action)
                     and isinstance(prior, Action)
-                    and row.action_type != prior.action_type
+                    and (row.action_type != prior.action_type or row.currency != prior.currency)
                 )
             ):
                 raise SourceError("invalid_revision")

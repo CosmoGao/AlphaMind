@@ -217,10 +217,7 @@ def _sec_symbols(db: Session, dataset: Dataset) -> set[tuple[str, str]]:
     )
 
 
-def _validate_facts(
-    db: Session, dataset: Dataset, market: str, facts: list[Row], issuers: set[str]
-) -> None:
-    ciks = _sec_symbols(db, dataset) if market == "US" else set()
+def _validate_facts(facts: list[Row], issuers: set[str], ciks: set[tuple[str, str]]) -> None:
     owners: dict[tuple[object, ...], str] = {}
     for fact in facts:
         issuer = fact["issuer_id"]
@@ -236,7 +233,13 @@ def _validate_facts(
 
 def validate_market(db: Session, dataset: Dataset, market: str) -> None:
     """来源适配器验证单文件。此处验证跨文件、跨期、跨批关系。"""
-    by = group(records(db, dataset, market))
+    ciks = _sec_symbols(db, dataset) if market == "US" else set()
+    validate_rows(records(db, dataset, market), ciks)
+    _validate_listing_history(db, dataset, market)
+
+
+def validate_rows(rows: list[Row], ciks: set[tuple[str, str]]) -> None:
+    by = group(rows)
     owners: dict[str, str] = {}
     calendar = {r["effective_date"]: r["session"] for r in by["calendar"]}
     for r in by["listing"]:
@@ -245,9 +248,8 @@ def validate_market(db: Session, dataset: Dataset, market: str) -> None:
     for r in by["industry"] + by["action"] + by["daily"]:
         if owners.get(r["security_id"]) != r["issuer_id"]:
             raise SourceError("identity_conflict")
-    _validate_facts(db, dataset, market, by["fact"], set(owners.values()))
+    _validate_facts(by["fact"], set(owners.values()), ciks)
     _validate_timeline(by["listing"], by["daily"], calendar)
-    _validate_listing_history(db, dataset, market)
 
 
 def _validate_listing_history(db: Session, dataset: Dataset, market: str) -> None:
