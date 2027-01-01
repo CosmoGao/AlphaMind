@@ -78,9 +78,17 @@ class Submission(Version):
                     raise SourceError("invalid_time")
         return self
 
-    def evidence(self) -> dict[str, object]:
+    def evidence(self, *, point_in_time: bool = False) -> dict[str, object]:
+        # period 已核与原件期末一致。两种投影保留同一份 SUB 证据，时点项单独置空期初。
         return self.model_dump(mode="json", include=set(Version.model_fields) | {"issuer_id"}) | {
-            "sec_sub": {"cik": self.cik.zfill(10), "sic": self.sic.zfill(4) if self.sic else None}
+            "sec_sub": {"cik": self.cik.zfill(10), "sic": self.sic.zfill(4) if self.sic else None},
+            "form_type": self.form,
+            "fiscal_year": self.fy,
+            "fiscal_period": self.fp,
+            "filed_date": self.filed.isoformat(),
+            "accepted_at": self.accepted.isoformat(),
+            "period_start": None if point_in_time else self.period_start.isoformat(),
+            "period_end": self.period_end.isoformat(),
         }
 
 
@@ -157,20 +165,14 @@ def project_facts(
             facts.append(
                 Fact.model_validate(
                     scope
-                    | filing.evidence()
+                    | filing.evidence(point_in_time=num.qtrs == 0)
                     | {
                         "source_symbol": filing.cik.zfill(10),
                         "metric_code": metric,
-                        "period_start": filing.period_start.isoformat() if num.qtrs else None,
-                        "period_end": filing.period_end.isoformat(),
                         "currency": num.uom,
                         "value": format(num.value, "f"),
                         "unit": "currency",
-                        "fiscal_year": filing.fy,
-                        "fiscal_period": filing.fp,
-                        "form_type": filing.form,
                         "consolidation_scope": "consolidated",
-                        "accepted_at": filing.accepted.isoformat(),
                     }
                 )
             )

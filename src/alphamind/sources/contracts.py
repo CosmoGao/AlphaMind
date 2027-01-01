@@ -210,24 +210,30 @@ class SecIdentity(StrictModel):
     sic: str | None = Field(pattern=r"^[0-9]{4}$")
 
 
+class FilingFields(StrictModel):
+    """财报与历史行业共用的申报原件字段，独立于各来源的可用时点。"""
+
+    fiscal_year: Extension[Annotated[int, Field(ge=1000, le=9999)]] = None
+    fiscal_period: Extension[Identifier] = None
+    form_type: Extension[Annotated[str, Field(pattern=r"^[A-Za-z0-9./_-]{1,32}$")]] = None
+    filed_date: Extension[Day] = None
+    accepted_at: Extension[Instant] = None
+    sec_sub: Extension[SecIdentity] = None
+
+
 def full_year(start: date, end: date) -> bool:
     """原件起止均含当日，支持公历年度和按周结账的 52/53 周年度。"""
     february = start.year if start.month <= 2 else start.year + 1
     return (end - start).days + 1 in (52 * 7, 53 * 7, 365 + isleap(february))
 
 
-class Fact(Revision):
+class Fact(Revision, FilingFields):
     metric_code: Literal["revenue", "net_income", "operating_cash_flow", "liabilities", "assets"]
     period_start: Day | None
     period_end: Day
     unit: Literal["currency"]
     value: Amount
-    fiscal_year: Extension[Annotated[int, Field(ge=1000, le=9999)]] = None
-    fiscal_period: Extension[Identifier] = None
-    form_type: Extension[Annotated[str, Field(pattern=r"^[A-Za-z0-9./_-]{1,32}$")]] = None
     consolidation_scope: Extension[Identifier] = None
-    accepted_at: Extension[Instant] = None
-    sec_sub: Extension[SecIdentity] = None
 
     @property
     def key(self) -> tuple[object, ...]:

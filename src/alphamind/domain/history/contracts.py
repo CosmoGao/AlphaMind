@@ -14,12 +14,12 @@ from alphamind.sources.contracts import (
     Amount,
     Day,
     Extension,
+    FilingFields,
     Identifier,
     Kind,
     LocalGrant,
     Market,
     Record,
-    SecIdentity,
     StrictModel,
     Version,
 )
@@ -112,17 +112,32 @@ class Listing(SecurityEvent):
         return self
 
 
-class Industry(SecurityEvent):
+class Industry(SecurityEvent, FilingFields):
     kind: Literal["industry"]
     taxonomy: Identifier
     industry: str | None = Field(pattern=r"^[\w .&/()-]{1,80}$")
     valid_until: Day | None = None
     industry_code: Extension[Identifier] = None
     sector_code: Extension[Identifier] = None
-    sec_sub: Extension[SecIdentity] = None
+    period_start: Extension[Day] = None
+    period_end: Extension[Day] = None
+
+    def check_filing_revision(self, prior: "Industry") -> None:
+        if not self.sec_sub or not prior.sec_sub:
+            return
+        if (
+            self.sec_sub.cik != prior.sec_sub.cik
+            or self.fiscal_year != prior.fiscal_year
+            or self.period_start != prior.period_start
+            or self.period_end != prior.period_end
+            or (self.accepted_at and prior.accepted_at and self.accepted_at <= prior.accepted_at)
+        ):
+            raise SourceError("invalid_revision")
 
     @model_validator(mode="after")
     def check_interval(self) -> Self:
+        if self.accepted_at and self.accepted_at >= self.published_at:
+            raise SourceError("invalid_time")
         if self.sec_sub and (
             self.taxonomy != "SEC-SIC"
             or not re.fullmatch(SEC_ACCESSION, self.source_version)
@@ -230,19 +245,14 @@ class Envelope(StrictModel):
                     and row.issuer_id != prior.issuer_id
                 )
                 or (
-                    isinstance(row, Industry)
-                    and isinstance(prior, Industry)
-                    and row.sec_sub
-                    and prior.sec_sub
-                    and row.sec_sub.cik != prior.sec_sub.cik
-                )
-                or (
                     isinstance(row, Action)
                     and isinstance(prior, Action)
                     and (row.action_type != prior.action_type or row.currency != prior.currency)
                 )
             ):
                 raise SourceError("invalid_revision")
+            if isinstance(row, Industry) and isinstance(prior, Industry):
+                row.check_filing_revision(prior)
             seen.add((row.key, row.source_version))
             previous[row.key] = row
         return rows

@@ -10,8 +10,9 @@ from sqlalchemy import select
 
 from alphamind.db.models import HistoryRecord
 from alphamind.domain.history.demo import MARKETS, seed_history
-from alphamind.domain.history.ingest import import_local
+from alphamind.domain.history.ingest import Ledger, import_local, read_source
 from alphamind.domain.history.query import freeze, read_snapshot
+from alphamind.domain.history.store import append_batch
 from alphamind.domain.synthetic import digest
 from alphamind.sources.__main__ import main
 from alphamind.sources.audit import audit
@@ -792,3 +793,160 @@ def test_standard_fy_requires_annual_form_and_duration(tmp_path, form, short):
     report = audit(**args)
     assert "missing_annual_pair" in codes(report)
     assert count(report, "fact")["valid"] == 0
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"accepted": "2024-03-01T20:15:00Z"},
+        {"filed": "20240302"},
+        {"period_start": "2023-01-02"},
+        {"period_start": "2022-12-01", "period_end": "2023-11-30", "period": "20231130"},
+        {"fy": 2022},
+    ],
+)
+def test_filing_evidence_conflict_and_replay(tmp_path, db, change):
+    args = fixture(tmp_path)
+    path = tmp_path / "industry"
+    original = read(path)
+    rows = read(path)["records"]
+    # 时间只改原版，最新行业仍与财报一致。期间变更同步修改整条行业链。
+    for row in rows:
+        if row["adsh"] == ORIGINAL or "period_start" in change or "fy" in change:
+            row.update(change)
+    write(path, envelope("industry", rows, "sec_sic"))
+    assert "filing_conflict" in codes(audit(**args))
+    with pytest.raises(SourceError, match="filing_conflict"):
+        import_local(db, args["ledger"])
+    assert db.scalar(select(HistoryRecord.id)) is None
+
+    write(path, original)
+    import_local(db, args["ledger"])
+    write(path, envelope("industry", rows, "sec_sic"))
+    write(args["ledger"], {"files": [{"file": "industry", "grant": grant("industry")}]})
+    with pytest.raises(SourceError, match="version_conflict"):
+        import_local(db, args["ledger"])
+
+
+def test_same_accession_across_files_and_transactions(tmp_path, db):
+    args = fixture(tmp_path)
+    ledger = read(args["ledger"])
+    extra = {"file": "other", "grant": grant("fact")}
+    write(tmp_path / "other", fsds([filing(2022) | {"adsh": ORIGINAL}]))
+    write(args["ledger"], {"files": [extra, *ledger["files"]]})
+    assert "filing_conflict" in codes(audit(**args))
+    with pytest.raises(SourceError, match="filing_conflict"):
+        import_local(db, args["ledger"])
+    assert db.scalar(select(HistoryRecord.id)) is None
+    write(args["ledger"], ledger)
+    import_local(db, args["ledger"])
+    sid = freeze(db, "verified_real", "US", DAY, datetime(2024, 3, 18, 22, tzinfo=UTC))
+    original = read_snapshot(db, sid)
+    before = set(db.scalars(select(HistoryRecord.record_hash)))
+    write(args["ledger"], {"files": [extra]})
+    with pytest.raises(SourceError, match="filing_conflict"):
+        import_local(db, args["ledger"])
+    assert set(db.scalars(select(HistoryRecord.record_hash))) == before
+    assert read_snapshot(db, sid) == original
+
+
+def test_independent_availability_and_equivalent_receipt_time(tmp_path, db):
+    args = fixture(tmp_path)
+    facts = read(tmp_path / "fact")
+    facts["records"][0]["available_at"] = "2024-03-19T00:00:00Z"
+    write(tmp_path / "fact", facts)
+    import_local(db, args["ledger"])
+    industry = read(tmp_path / "industry")
+    for row in industry["records"]:
+        if row["adsh"] == AMENDMENT:
+            row["accepted"] = "2024-03-08T15:00:00-05:00"
+    write(tmp_path / "industry", industry)
+    assert not any(batch["inserted"] for batch in import_local(db, args["ledger"]))
+    assert "filing_conflict" not in codes(audit(**args))
+    sid = freeze(db, "verified_real", "US", DAY, datetime(2024, 3, 18, 22, tzinfo=UTC))
+    (item,) = read_snapshot(db, sid)["items"]
+    assert {r["source_version"] for r in item["facts"]} == {ORIGINAL}
+    event = item["industry"]
+    assert event["source_version"] == AMENDMENT
+    assert event["accepted_at"] == "2024-03-08T20:00:00Z"
+    assert event["filed_date"] == "2024-03-08"
+    assert (event["period_start"], event["period_end"]) == ("2023-01-01", "2023-12-31")
+
+
+@pytest.mark.parametrize(
+    "omitted,reason",
+    [("sec_sub", "missing_sec_identity"), ("filed_date", "missing_filing_evidence")],
+)
+def test_older_industry_projection_readable_but_ineligible(tmp_path, db, omitted, reason):
+    args = fixture(tmp_path)
+    source = next(
+        item
+        for item in Ledger.model_validate(read(args["ledger"])).files
+        if item.grant.kind == "industry"
+    )
+    path = tmp_path / source.file
+    _, records = read_source(path, source.grant, frozenset())
+    rows = [
+        r.model_dump(mode="json", exclude={"source_key", "market", "kind", "record_hash", omitted})
+        for r in records
+    ]
+    write(path, envelope("industry", rows))
+    assert reason in codes(audit(**args))
+    import_local(db, args.pop("ledger"))
+    sid = freeze(db, "verified_real", "US", DAY, datetime(2024, 3, 18, 22, tzinfo=UTC))
+    snapshot = read_snapshot(db, sid)
+    assert reason in codes(audit(db=db, snapshot_id=sid, **args))
+    assert read_snapshot(db, sid) == snapshot
+
+
+@pytest.mark.parametrize(
+    "available,conflict",
+    [("2024-03-19T21:29:59.999999Z", True), ("2024-03-19T17:30:00-04:00", False)],
+)
+def test_earlier_bar_and_exit_visible_together(tmp_path, db, available, conflict):
+    args = fixture(tmp_path)
+    listings = read(tmp_path / "listing")["records"]
+    exit_event = listings[-1]
+    listings.append(exit_event | evidence("2024-03-19", 2))
+    exit_event.update(evidence("2024-03-15"), last_trade_date="2024-03-13")
+    write(tmp_path / "listing", envelope("listing", listings))
+    bars = read(tmp_path / "daily")["records"]
+    bar = next(r for r in bars if r["security_id"] == "SYN-B" and r["trade_date"] == "2024-03-14")
+    # 日线更正晚于退市更正，只有回放两边的前驱才能发现冲突。
+    bar["available_at"] = available
+    bars.append(bar | evidence("2024-03-20", 2))
+    write(tmp_path / "daily", envelope("daily", bars))
+    report = audit(**args)
+    assert ("listing_conflict" in codes(report)) == conflict
+    if conflict:
+        with pytest.raises(SourceError, match="listing_conflict"):
+            import_local(db, args["ledger"])
+        assert db.scalar(select(HistoryRecord.id)) is None
+    else:
+        import_local(db, args.pop("ledger"))
+        sid = freeze(db, "verified_real", "US", DAY, datetime(2024, 3, 21, 22, tzinfo=UTC))
+        frozen = audit(db=db, snapshot_id=sid, **args)
+        assert frozen["predecessors_digest"] == report["predecessors_digest"]
+        assert "listing_conflict" not in codes(frozen)
+
+
+@pytest.mark.parametrize("conflict", ["listing_conflict", "filing_conflict"])
+def test_audit_rechecks_existing_frozen_predecessors(tmp_path, db, conflict):
+    args = fixture(tmp_path)
+    if conflict == "filing_conflict":
+        industry = read(tmp_path / "industry")
+        industry["records"][1]["accepted"] = "2024-03-01T20:15:00Z"
+        write(tmp_path / "industry", industry)
+    else:
+        listings = read(tmp_path / "listing")["records"]
+        listings.append(listings[-1] | evidence("2024-03-19", 2))
+        listings[-2].update(evidence("2024-03-15"), last_trade_date="2024-03-13")
+        write(tmp_path / "listing", envelope("listing", listings))
+    # 模拟旧库存，仅在隔离事务中逐批写入，避免由新版跨批检查提前拒收。
+    for item in Ledger.model_validate(read(args.pop("ledger"))).files:
+        layout, rows = read_source(tmp_path / item.file, item.grant, frozenset())
+        append_batch(db, item.grant, "verified_real", layout, rows)
+    sid = freeze(db, "verified_real", "US", DAY, datetime(2024, 3, 21, 22, tzinfo=UTC))
+    view = read_snapshot(db, sid)
+    assert conflict in codes(audit(db=db, snapshot_id=sid, **args))
+    assert read_snapshot(db, sid) == view

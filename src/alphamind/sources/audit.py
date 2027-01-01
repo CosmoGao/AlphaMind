@@ -1,6 +1,5 @@
 """离线审计台账或冻结清单。仅返回来源依据、摘要、汇总和固定错误分类。"""
 
-import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from itertools import chain
@@ -14,12 +13,19 @@ from alphamind.db.models import HistoryBatch
 from alphamind.domain.history.contracts import Access, Calendar, Dataset, Entry
 from alphamind.domain.history.ingest import Ledger, read_source
 from alphamind.domain.history.query import snapshot_evidence
-from alphamind.domain.history.store import Row, records, validate_filings, validate_rows
+from alphamind.domain.history.store import (
+    Row,
+    listing_versions,
+    records,
+    validate_filings,
+    validate_listing_history,
+    validate_rows,
+)
 from alphamind.domain.pit import SnapshotConflict
 from alphamind.domain.synthetic import digest
 
 from .common import SourceError
-from .contracts import SEC_ACCESSION, StrictModel, instant
+from .contracts import StrictModel, instant
 from .coverage import Control, measure
 from .fees import Fee, FeeFile, FeeGrant, freeze_fees
 from .files import read_object
@@ -38,7 +44,7 @@ class Controls(StrictModel):
     years: list[Control]
 
 
-CHAIN_KINDS = ("listing", "industry", "fact")
+CHAIN_KINDS = ("listing", "daily", "industry", "fact")
 
 
 @dataclass
@@ -189,19 +195,6 @@ def audit(
             dataset = result.snapshot(db, snapshot_id)
         else:
             raise SourceError("missing_input")
-        ciks = validate_filings(chain(result.previous, result.rows))
-        if any(
-            not r.get("sec_sub")
-            and (
-                r.get("layout") == "sec_fsds"
-                or (
-                    r.get("taxonomy") == "SEC-SIC"
-                    and re.fullmatch(SEC_ACCESSION, r["source_version"])
-                )
-            )
-            for r in chain(result.previous, result.rows)
-        ):
-            result.reasons.append({"code": "missing_sec_identity", "market": "US"})
         markets = sorted({r["market"] for r in result.rows})
         if fees:
             result.read_fees(fees, dataset)
@@ -212,8 +205,15 @@ def audit(
             raise SourceError("duplicate_control")
         for market in markets:
             rows = [r for r in result.rows if r["market"] == market]
+            previous = [r for r in result.previous if r["market"] == market]
             try:
-                validate_rows(rows, ciks if market == "US" else set())
+                ciks = (
+                    validate_filings(chain(previous, rows), require_evidence=True)
+                    if market == "US"
+                    else set()
+                )
+                validate_rows(rows, ciks)
+                validate_listing_history(listing_versions(chain(previous, rows)))
             except SourceError as exc:
                 result.reasons.append({"code": str(exc), "market": market})
             result.coverage.extend(
@@ -224,11 +224,7 @@ def audit(
                     [c for c in totals if c.market == market],
                     [g for g in result.grants if g["market"] == market],
                     result.reasons,
-                    [
-                        r
-                        for r in result.previous
-                        if r["market"] == market and r["kind"] == "listing"
-                    ],
+                    [r for r in previous if r["kind"] == "listing"],
                 )
             )
     except SnapshotConflict as exc:
