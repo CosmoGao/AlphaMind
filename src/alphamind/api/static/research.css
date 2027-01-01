@@ -1,0 +1,102 @@
+#research {
+  font-variant-numeric: tabular-nums;
+}
+#research :where(fieldset, .metric, .reasoning, #contexts) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+#research #subject {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+}
+#card-notice,
+#sections,
+#contexts,
+.interpretation button {
+  margin-top: 12px;
+}
+#card-notice {
+  margin-bottom: 12px;
+}
+#sections button[aria-pressed="true"] {
+  background: var(--color-selected-bg);
+  color: var(--color-selected-fg);
+  border-color: var(--color-primary);
+  font-weight: 600;
+}
+#research :where(h3, h4) {
+  font-size: var(--font-size-title-sm);
+  margin: 16px 0 6px;
+}
+#research h4 {
+  font-size: inherit;
+}
+#research .metric {
+  padding: 12px 0;
+  border-top: 1px solid var(--color-border);
+  grid-template-columns: minmax(120px, 25%) minmax(0, 1fr);
+}
+#research .metric:has(.measurement + .measurement) {
+  grid-template-columns: minmax(120px, 25%) repeat(2, minmax(0, 1fr));
+}
+.metric .badge,
+.measurement b {
+  display: block;
+  width: fit-content;
+  margin-top: 4px;
+}
+.metric .badge {
+  font-weight: 500;
+}
+.measurement b {
+  margin-top: 0;
+  font-size: var(--font-size-title-sm);
+}
+.interpretation:only-child,
+.card-context:only-child {
+  grid-column: 1/-1;
+}
+.interpretation,
+.card-context {
+  background: var(--color-surface-subtle);
+  padding: 12px 16px;
+  border-radius: var(--radius-control);
+}
+#research .interpretation > h4:first-child {
+  margin-top: 0;
+}
+#research details details {
+  border-top: 1px solid var(--color-border);
+  margin-top: 8px;
+  padding: 4px;
+}
+#research details p {
+  margin-block: 6px;
+}
+#research summary {
+  padding-block: 6px;
+}
+@media (max-width: 700px) {
+  #research
+    :is(
+      #subject,
+      #versions,
+      #contexts,
+      .reasoning,
+      .metric,
+      .metric:has(.measurement + .measurement)
+    ) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  #research .measurement + .measurement {
+    border-top: 1px dashed var(--color-border);
+    padding-top: 8px;
+  }
+}
+@media (forced-colors: active) {
+  #sections button[aria-pressed="true"] {
+    outline: 2px solid Highlight;
+  }
+}

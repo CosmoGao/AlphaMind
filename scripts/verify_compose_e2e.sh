@@ -123,7 +123,7 @@ if refusal=$(compose run --rm --no-deps app alembic downgrade 0001 2>&1); then
 fi
 [[ "$refusal" == *"拒绝有损降级"* ]]
 compose exec -T postgres psql -U alphamind -v ON_ERROR_STOP=1 -Atc \
-  "SELECT version_num FROM alembic_version" | grep -qx 0003
+  "SELECT version_num FROM alembic_version" | grep -qx 0004
 compose run --rm --no-deps app alembic upgrade head
 compose run --rm --no-deps app alembic check
 echo "有损降级已拒绝，迁移版本及结构均未变化"
@@ -135,10 +135,23 @@ if refusal=$(compose run --rm --no-deps app alembic downgrade 0002 2>&1); then
     exit 1
 fi
 [[ "$refusal" == *"拒绝有损降级"* ]]
+# 0003 已有修订及快照。先往返再生成研究卡，验证不会误删已有数据。
+compose run --rm --no-deps app alembic downgrade 0003
+compose run --rm --no-deps app alembic upgrade head
+compose run --rm --no-deps app alembic check
+[[ "$before" == "$(compose run --rm --no-deps -T app alphamind status)" ]]
+compose run --rm --no-deps -T app python - write < scripts/verify_research.py
+before=$(compose run --rm --no-deps -T app alphamind status)
+if refusal=$(compose run --rm --no-deps app alembic downgrade 0003 2>&1); then
+    echo "未阻止丢失研究卡" >&2
+    exit 1
+fi
+[[ "$refusal" == *"拒绝有损降级"* ]]
 compose --profile cli down
 compose --profile cli up -d --wait --wait-timeout 120
 compose exec -T app python - read < scripts/verify_runtime.py
 compose exec -T app python - read < scripts/verify_history.py
+compose exec -T app python - read < scripts/verify_research.py
 [[ "$before" == "$(cli status)" ]]
 if [[ ${ALPHAMIND_BROWSER_TEST:-} == 1 ]]; then
     # 新的临时空库，避免浏览器演示修改前面的验收数据。
@@ -146,4 +159,7 @@ if [[ ${ALPHAMIND_BROWSER_TEST:-} == 1 ]]; then
     compose --profile cli up -d --wait --wait-timeout 120
     node scripts/verify_history_browser.cjs "$(compose port app 8000)"
     node scripts/verify_admin_browser.cjs "$(compose port app 8000)"
+    compose --profile cli down -v
+    compose up -d --wait --wait-timeout 120
+    node scripts/verify_research_browser.cjs "$(compose port app 8000)"
 fi

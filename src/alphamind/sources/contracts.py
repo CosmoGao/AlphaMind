@@ -92,13 +92,17 @@ class Grant(Permissions, Scope):
     pass
 
 
+def canonical_decimal(value: Decimal) -> str:
+    """摘要使用定点十进制，消除小数尾零和负零，不经浮点或上下文舍入。"""
+    if not value:
+        return "0"
+    digits = format(value, "f")
+    return digits.rstrip("0").rstrip(".") if "." in digits else digits
+
+
 def _canonical(value: object) -> str:
     if isinstance(value, Decimal):
-        # 不经浮点和 Decimal 上下文舍入，消除无意义的尾零和负零。
-        if not value:
-            return "0"
-        digits = format(value, "f")
-        return digits.rstrip("0").rstrip(".") if "." in digits else digits
+        return canonical_decimal(value)
     if isinstance(value, date):
         return value.isoformat()
     raise TypeError("unsupported_value")

@@ -84,7 +84,10 @@ def main():
         row = db.scalar(select(ModelRuntime).filter_by(runtime_key="locked"))
         assert row and len(read_key(row)) == 48
     assert api("routes", method="GET")["industry_analysis"]["runtime_key"] == "mock-runtime-a"
-    failed, success, *_ = api("logs", method="GET")
+    # 研究卡另有快照关联的调用。此处按原验证范围核对独立运行时探测。
+    failed, success, *_ = [
+        row for row in api("logs", method="GET") if row["decision_snapshot_id"] is None
+    ]
     assert success["runtime_key_snapshot"] == "runner"
     assert failed["requires_evidence"] and failed["request_id"]
     for path, ident in [

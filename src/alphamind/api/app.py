@@ -9,7 +9,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
 
 from alphamind import __version__
-from alphamind.api.routes import health, history, models, snapshots
+from alphamind.api.routes import health, history, models, research, snapshots
 from alphamind.config import SecretRedactor
 from alphamind.domain.pit import SnapshotConflict
 from alphamind.sources.common import SourceError
@@ -18,7 +18,7 @@ for name in ("uvicorn.error", "uvicorn.access", "alphamind"):
     logging.getLogger(name).addFilter(SecretRedactor())
 
 app = FastAPI(title="AlphaMind · 智策", version=__version__)
-for router in (health.router, snapshots.router, models.router, history.router):
+for router in (health.router, snapshots.router, models.router, history.router, research.router):
     app.include_router(router)
 
 
